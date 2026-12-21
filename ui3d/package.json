@@ -8,6 +8,6 @@
     "three": "^0.188.0"
   },
   "scripts": {
-    "vendor": "cp node_modules/three/build/three.module.js vendor/three.module.js && cp node_modules/three/examples/jsm/controls/OrbitControls.js vendor/addons/controls/OrbitControls.js"
+    "vendor": "cp node_modules/three/build/three.module.js vendor/three.module.js && cp node_modules/three/build/three.core.js vendor/three.core.js && cp node_modules/three/examples/jsm/controls/OrbitControls.js vendor/addons/controls/OrbitControls.js"
   }
 }
