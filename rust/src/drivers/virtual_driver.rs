@@ -363,6 +363,8 @@ struct VirtualState {
     discovering: bool,
     tick_count: i64,
     scan_generation: u64,
+    /// Simulated RF interference level 0.0–1.0 (lab feature).
+    interference: f64,
 }
 
 pub struct VirtualDriver {
@@ -380,6 +382,7 @@ impl VirtualDriver {
                 discovering: false,
                 tick_count: 0,
                 scan_generation: 0,
+                interference: 0.0,
             })),
         }
     }
@@ -827,6 +830,42 @@ impl BluetoothDriver for VirtualDriver {
         Ok(())
     }
 
+    fn set_interference(&self, level: f64) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        state.interference = clamp(level, 0.0, 1.0);
+        Ok(())
+    }
+
+    fn measure_latency(&self, device_id: &str) -> Result<f64, String> {
+        let state = self.state.lock().unwrap();
+        let Some(idx) = Self::resolve_idx(&state, device_id) else {
+            return Err(format!("Device {} not found", device_id));
+        };
+        let dev = &state.devices[idx];
+        if !dev.audio_supports_audio() {
+            return Err(format!(
+                "Device {} has no audio output to measure",
+                device_id
+            ));
+        }
+        let codec = dev
+            .get("audio")
+            .and_then(|a| a.get("codec"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("SBC")
+            .to_string();
+        let tier_mode = dev
+            .get("audio")
+            .and_then(|a| a.get("qualityTier"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let (nominal, _j, _b, _a) =
+            effective_codec_params(&codec, tier_mode.as_deref().unwrap_or("auto"));
+        // Simulated probe: ±3% measurement noise around the nominal point
+        // (clock + buffer quantization of a real loopback measurement).
+        Ok(crate::domain::round2(nominal * (0.97 + rand_f64() * 0.06)))
+    }
+
     fn apply_sync_delays(
         &self,
         delays_ms: &[(String, f64)],
@@ -853,6 +892,7 @@ impl BluetoothDriver for VirtualDriver {
         }
         state.tick_count += 1;
         let tick = state.tick_count;
+        let interference = state.interference;
         let now = now_ms();
 
         for idx in 0..state.devices.len() {
@@ -868,7 +908,9 @@ impl BluetoothDriver for VirtualDriver {
             let base = state.base_rssi.get(&id).copied().unwrap_or(fallback_base);
             let dev = &mut state.devices[idx];
             let oscillation = (tick as f64 * 0.45 + radar * 0.08).sin() * 2.5 + (rand_f64() - 0.5) * 1.4;
-            let rssi = js_round(clamp(base as f64 + oscillation, -95.0, -32.0)) as i64;
+            // RF interference drags effective signal strength down.
+            let rssi =
+                js_round(clamp(base as f64 + oscillation - interference * 10.0, -95.0, -32.0)) as i64;
             dev.obj_set("rssi", Json::Num(rssi as f64));
             dev.obj_set("estimatedDistanceM", Json::Num(estimate_distance_meters(rssi as f64)));
             dev.obj_set("lastSeenAt", Json::Num(now as f64));
@@ -890,6 +932,8 @@ impl BluetoothDriver for VirtualDriver {
                 let supports_audio = dev.audio_supports_audio();
                 let jitter_noise = (rand_f64() - 0.5) * 0.8;
                 let jitter_base = if supports_audio { tier_jitter } else { 1.0 };
+                // Interference adds bursty jitter on top of the codec base.
+                let jitter_base = jitter_base + interference * (3.0 + rand_f64() * 4.0);
                 let jitter = round2_display((jitter_base + jitter_noise).max(0.4));
                 dev.obj_set("jitterMs", Json::Num(jitter));
                 dev.obj_set(
@@ -897,7 +941,11 @@ impl BluetoothDriver for VirtualDriver {
                     Json::Num(clamp(js_round((rssi as f64 + 100.0) * 1.85), 60.0, 99.0)),
                 );
                 let loss_base = if rssi < -72 { 0.45 } else { 0.05 };
-                let loss = round2_display((loss_base + rand_f64() * 0.08).max(0.0));
+                // Interference-driven retransmissions: 2.5–4.5% extra loss
+                // at full level — enough to trip engine RF protection.
+                let loss = round2_display(
+                    (loss_base + rand_f64() * 0.08 + interference * (2.5 + rand_f64() * 2.0)).max(0.0),
+                );
                 dev.obj_set("packetLossPct", Json::Num(loss));
 
                 let measured_skew = round2_display(base_skew + (tick as f64 * 0.3).sin() * 0.4);
@@ -1060,6 +1108,119 @@ impl BluetoothDriver for VirtualDriver {
         dev.obj_set("telemetry", Json::Arr(vec![telemetry_sample]));
 
         state.base_rssi.insert(id.clone(), rssi as i64);
+        upsert_device(&mut state.devices, dev.clone());
+        Ok(dev)
+    }
+
+    fn create_device(&self, input: &Json) -> Result<Json, String> {
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Err("Device name is required".to_string());
+        }
+        let category_raw = input
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("speaker")
+            .trim()
+            .to_lowercase();
+        let category = match category_raw.as_str() {
+            "speaker" | "headphones" | "buds" | "earbuds" | "soundbar" | "unknown" => {
+                category_raw.clone()
+            }
+            _ => "speaker".to_string(),
+        };
+        let rssi = input
+            .get("rssi")
+            .and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite())
+            .map(|n| clamp(n, -95.0, -30.0))
+            .unwrap_or(-58.0);
+        let now = now_ms();
+        let mut state = self.state.lock().unwrap();
+
+        // Generate a unique locally-administered MAC for the new device.
+        let mac = loop {
+            let octet = |shift: u32| -> u64 {
+                (((now as u64) >> shift) ^ ((rand_f64() * 65536.0) as u64)) & 0xff
+            };
+            let candidate = format!(
+                "F2:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                octet(0),
+                octet(8),
+                octet(16),
+                octet(24),
+                octet(5)
+            );
+            if !state.devices.iter().any(|d| d.dev_id() == candidate) {
+                break normalize_mac(&candidate);
+            }
+        };
+
+        let codec = "SBC";
+        let supported: Vec<&str> = vec!["SBC", "AAC"];
+        let spec = codec_spec(codec);
+        let skew = ((rand_f64() * 36.0) - 18.0).round() * 0.9;
+        state.base_rssi.insert(mac.clone(), rssi as i64);
+        state.clock_skew_seed.insert(mac.clone(), skew);
+
+        let history: Vec<Json> = (0..8)
+            .map(|idx| {
+                let mut sample = Json::new_obj();
+                sample.obj_set("timestamp", Json::Num((now - (8 - idx) * 2000) as f64));
+                sample.obj_set("rssi", Json::Num(rssi));
+                sample.obj_set("jitterMs", Json::Num(0.0));
+                sample.obj_set("driftPpm", Json::Num(0.0));
+                sample.obj_set("packetLossPct", Json::Num(0.0));
+                sample
+            })
+            .collect();
+
+        let audio = audio_state(
+            true,
+            80.0,
+            "stereo",
+            codec,
+            &supported,
+            spec.base_latency_ms,
+            spec.base_latency_ms,
+            0.0,
+        );
+
+        let radar_angle = (rand_f64() * 360.0).floor() as i64;
+        let mut dev = Json::new_obj();
+        dev.obj_set("id", Json::str(mac.clone()));
+        dev.obj_set("address", Json::str(mac.clone()));
+        dev.obj_set("name", Json::str(name));
+        dev.obj_set("vendor", Json::str("PolyBlue Virtual"));
+        dev.obj_set("category", Json::str(category));
+        dev.obj_set("transport", Json::str("dual"));
+        dev.obj_set("bluetoothVersion", Json::str("5.4"));
+        dev.obj_set("paired", Json::Bool(true));
+        dev.obj_set("trusted", Json::Bool(true));
+        dev.obj_set("favorite", Json::Bool(false));
+        dev.obj_set("connected", Json::Bool(false));
+        dev.obj_set("phase", Json::str("disconnected"));
+        dev.obj_set("phaseProgress", Json::Num(0.0));
+        dev.obj_set("rssi", Json::Num(rssi));
+        dev.obj_set("estimatedDistanceM", Json::Num(estimate_distance_meters(rssi)));
+        dev.obj_set("batteryLevel", Json::Num(85.0));
+        dev.obj_set("linkQuality", Json::Num(0.0));
+        dev.obj_set("jitterMs", Json::Num(0.0));
+        dev.obj_set("packetLossPct", Json::Num(0.0));
+        dev.obj_set("bitrateKbps", Json::Num(0.0));
+        dev.obj_set("connectedAt", Json::Null);
+        dev.obj_set("lastSeenAt", Json::Num(now as f64));
+        dev.obj_set("radarAngleDeg", Json::Num(radar_angle as f64));
+        dev.obj_set("audio", audio);
+        dev.obj_set("proximity", proximity_state(-60.0, -88.0));
+        dev.obj_set("gattServices", Json::Arr(vec![battery_svc("55", "85%")]));
+        dev.obj_set("telemetry", Json::Arr(history));
+
         upsert_device(&mut state.devices, dev.clone());
         Ok(dev)
     }

@@ -800,6 +800,19 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
         };
     }
 
+    if segments == ["api", "devices"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let name_ok = body.get("name").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if !name_ok {
+                    return Response::error(400, "name is required");
+                }
+                engine_result(engine.create_device(&body), |d| Response::json(201, &d))
+            }
+            Err(r) => r,
+        };
+    }
+
     // --- Per-device controls ---
     if segments.len() == 4 && segments[0] == "api" && segments[1] == "devices" {
         let id = segments[2].clone();
@@ -822,6 +835,9 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
             }
             ("POST", "pair") => {
                 return engine_result(engine.pair_device(&id), |d| Response::json(200, &d));
+            }
+            ("POST", "calibrate") => {
+                return engine_result(engine.calibrate_device(&id), |d| Response::json(200, &d));
             }
             _ => {}
         }
@@ -855,6 +871,20 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
     }
     if segments == ["api", "sync", "auto-align"] && method == "POST" {
         return engine_result(engine.auto_align_all(), |s| Response::json(200, &s));
+    }
+
+    // --- Lab: simulated RF interference (virtual driver) ---
+    if segments == ["api", "lab", "interference"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let level = match body.get("level") {
+                    Some(Json::Num(n)) if n.is_finite() => *n,
+                    _ => 0.0,
+                };
+                engine_result(engine.set_lab_interference(level), |o| Response::json(200, &o))
+            }
+            Err(r) => r,
+        };
     }
 
     // --- Device groups (scenes) ---

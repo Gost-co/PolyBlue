@@ -223,6 +223,11 @@ fn sanitize_device_prefs(raw: Option<&Json>) -> Json {
                 pref.obj_set("qualityMode", Json::str(qm));
             }
         }
+        if let Some(m) = finite_num(value.get("measuredLatencyMs")) {
+            if (5.0..=500.0).contains(&m) {
+                pref.obj_set("measuredLatencyMs", Json::Num(m));
+            }
+        }
         if let Some(eq) = sanitize_equalizer_bands(value.get("eq")) {
             pref.obj_set("eq", eq);
         }

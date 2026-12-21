@@ -348,6 +348,8 @@ POLYBLUE_UI_DIR=$PWD/ui3d ./rust/target/release/polyblue
 
 Three.js is vendored under `ui3d/vendor/` (`npm run vendor` inside `ui3d/` refreshes it after `npm install`).
 
+The 3D UI also includes an **RF Lab** card (simulated interference 0–100% on the virtual driver; sustained packet loss makes the engine automatically cap and later restore codec quality tiers), an **Engine Settings** card (driver mode hot-swap, LAN remote, auto-reconnect, stagger/watchdog cadences, and config export/import/reset), device search filtering, a phase-error sparkline, manual device creation, and per-device latency calibration from the inspector. Calibration is also available over the API: `POST /api/devices/:id/calibrate` stores a measured `audio.measuredLatencyMs` that overrides the nominal codec latency in sync planning until the codec changes; `POST /api/lab/interference {"level": 0.0–1.0}` drives the lab, and `POST /api/devices {"name": "…", "category": "speaker"}` creates a new virtual audio device.
+
 ---
 
 ### Platform-Specific Native Setup

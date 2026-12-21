@@ -79,6 +79,12 @@ struct Inner {
     /// plan's applied delays so outputs stay phase-locked over time.
     drift_accum: HashMap<String, f64>,
     last_tick_ms: i64,
+    /// Simulated RF interference level (lab, virtual driver only).
+    lab_interference: f64,
+    /// Per-device quality-tier ceilings imposed by RF protection (auto mode).
+    tier_cap: HashMap<String, String>,
+    rf_bad_ticks: u32,
+    rf_good_ticks: u32,
     connecting_ids: HashSet<String>,
     proximity_cooldown: HashMap<String, i64>,
 }
@@ -100,6 +106,7 @@ fn resolve_quality_tiers(inner: &mut Inner) -> Vec<(String, String, String)> {
     if budget <= 0.0 {
         return Vec::new();
     }
+    let caps = inner.tier_cap.clone();
 
     let mut changes = Vec::new();
     for dev in inner.devices_cache.iter_mut() {
@@ -140,6 +147,36 @@ fn resolve_quality_tiers(inner: &mut Inner) -> Vec<(String, String, String)> {
                 None => (mode.clone(), spec.base_latency_ms, spec.bitrate_kbps),
             }
         };
+
+        // RF-protection ceiling (auto mode only): never exceed the cap the
+        // protection loop imposed after sustained packet loss.
+        let mut tier_mode = tier_mode;
+        let mut latency = latency;
+        let mut bitrate = bitrate;
+        if mode == "auto" {
+            if let Some(cap) = caps.get(&dev.dev_id()) {
+                let rank = |m: &str| match m {
+                    "max" => 2,
+                    "high" => 1,
+                    _ => 0,
+                };
+                if rank(&tier_mode) > rank(cap) {
+                    let (lat, _j, br, _a) = effective_codec_params(&codec, cap);
+                    tier_mode = cap.clone();
+                    latency = lat;
+                    bitrate = br;
+                }
+            }
+        }
+        // A calibrated measurement overrides the nominal tier latency.
+        if let Some(m) = dev
+            .get("audio")
+            .and_then(|a| a.get("measuredLatencyMs"))
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n >= 5.0 && *n <= 500.0)
+        {
+            latency = m;
+        }
 
         let cur_tier = dev
             .get("audio")
@@ -245,6 +282,10 @@ impl Engine {
                 drift: HashMap::new(),
                 drift_accum: HashMap::new(),
                 last_tick_ms: 0,
+                lab_interference: 0.0,
+                tier_cap: HashMap::new(),
+                rf_bad_ticks: 0,
+                rf_good_ticks: 0,
                 connecting_ids: HashSet::new(),
                 proximity_cooldown: HashMap::new(),
             })),
@@ -353,6 +394,10 @@ impl Engine {
             "driverNotes",
             Json::Arr(driver_notes.iter().map(|n| Json::str(n.as_str())).collect()),
         );
+        diagnostics.obj_set(
+            "labInterference",
+            Json::Num(self.inner.lock().unwrap().lab_interference),
+        );
 
         let mut snap = Json::new_obj();
         snap.obj_set("adapter", adapter);
@@ -398,6 +443,7 @@ impl Engine {
     pub fn snapshot_string(&self) -> Result<String, String> {
         let driver = self.driver()?;
         let adapter = driver.get_adapter_info();
+        let lab_interference = self.inner.lock().unwrap().lab_interference;
 
         // Store-backed sections first (store lock never nested in engine lock).
         let mut settings_str = String::with_capacity(256);
@@ -474,7 +520,9 @@ impl Engine {
                 first = false;
                 Json::str(n.as_str()).write_compact(&mut out);
             }
-            out.push_str("]}");
+            out.push_str("],\"labInterference\":");
+            Json::Num(lab_interference).write_compact(&mut out);
+            out.push('}');
         }
         out.push_str(",\"serverTime\":");
         Json::Num(now_ms() as f64).write_compact(&mut out);
@@ -690,6 +738,12 @@ impl Engine {
                     }
                 }
             }
+            if let Some(m) = p.get("measuredLatencyMs").and_then(|v| v.as_f64()) {
+                if (5.0..=500.0).contains(&m) {
+                    audio_set(dev, "measuredLatencyMs", Json::Num(m));
+                    audio_set(dev, "intrinsicLatencyMs", Json::Num(m));
+                }
+            }
         }
     }
 
@@ -703,7 +757,7 @@ impl Engine {
         if let Some(fav) = dev.get("favorite") {
             pref.obj_set("favorite", fav.clone());
         }
-        for key in ["volume", "routing", "manualOffsetMs", "codec", "qualityMode", "eq"] {
+        for key in ["volume", "routing", "manualOffsetMs", "codec", "qualityMode", "measuredLatencyMs", "eq"] {
             if let Some(v) = audio.get(key) {
                 pref.obj_set(key, v.clone());
             }
@@ -1087,6 +1141,29 @@ impl Engine {
         Ok(dev)
     }
 
+    pub fn create_device(&self, input: &Json) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let dev = driver.create_device(input)?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            upsert_device(&mut inner.devices_cache, dev.clone());
+        }
+        self.apply_saved_device_prefs();
+        let stored = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .devices_cache
+                .iter()
+                .find(|d| d.dev_id() == dev.dev_id())
+                .cloned()
+                .unwrap_or(dev.clone())
+        };
+        let name = stored.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        self.log("info", &format!("Created device: {}.", name));
+        self.emit_snapshot()?;
+        Ok(stored)
+    }
+
     pub fn update_device_audio(&self, device_id: &str, patch: &Json) -> Result<Json, String> {
         let driver = self.driver()?;
         let mut volume_action: Option<(f64, bool)> = None;
@@ -1271,6 +1348,11 @@ impl Engine {
                         let dev = &mut inner.devices_cache[idx];
                         audio_set(dev, "codec", Json::str(codec.as_str()));
                         audio_set(dev, "intrinsicLatencyMs", Json::Num(latency));
+                        // A calibration belongs to the previous codec's
+                        // pipeline — drop it on codec switch.
+                        if let Some(a) = dev.get_mut("audio") {
+                            remove_key(a, "measuredLatencyMs");
+                        }
                         if dev.dev_connected() {
                             dev.obj_set("bitrateKbps", Json::Num(bitrate));
                         }
@@ -1555,6 +1637,169 @@ impl Engine {
             audio_set(dev, "effectiveLatencyMs", Json::Num(adj_effective));
             audio_set(dev, "phaseDeltaMs", Json::Num(adj_phase));
         }
+    }
+
+    /// Closed-loop RF protection: sustained packet loss across connected
+    /// audio outputs caps codec quality tiers (auto mode only) until the
+    /// link recovers. Hysteresis: 2 bad ticks to engage, 3 good ticks to
+    /// release one notch per step.
+    fn update_rf_protection(&self) {
+        let (avg_loss, targets): (f64, Vec<(String, String)>) = {
+            let inner = self.inner.lock().unwrap();
+            let mut sum = 0.0f64;
+            let mut n = 0usize;
+            let mut targets = Vec::new();
+            for dev in inner.devices_cache.iter() {
+                if dev.dev_connected() && dev.audio_supports_audio() {
+                    sum += dev
+                        .get("packetLossPct")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    n += 1;
+                    let mode = dev
+                        .get("audio")
+                        .and_then(|a| a.get("qualityMode"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("auto")
+                        .to_string();
+                    if mode == "auto" {
+                        let tier = dev
+                            .get("audio")
+                            .and_then(|a| a.get("qualityTier"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("standard")
+                            .to_string();
+                        targets.push((dev.dev_id(), tier));
+                    }
+                }
+            }
+            if n == 0 {
+                return;
+            }
+            (sum / n as f64, targets)
+        };
+
+        let mut logs: Vec<String> = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if avg_loss > 2.5 {
+                inner.rf_bad_ticks += 1;
+                inner.rf_good_ticks = 0;
+            } else {
+                inner.rf_good_ticks += 1;
+                inner.rf_bad_ticks = 0;
+            }
+            if inner.rf_bad_ticks >= 2 {
+                inner.rf_bad_ticks = 0;
+                for (id, tier) in &targets {
+                    let current = inner
+                        .tier_cap
+                        .get(id)
+                        .map(|s| s.as_str())
+                        .unwrap_or(tier.as_str());
+                    let lowered = match current {
+                        "max" => "high",
+                        _ => "standard",
+                    };
+                    inner.tier_cap.insert(id.clone(), lowered.to_string());
+                    logs.push(format!(
+                        "RF protection engaged for {}: quality capped at {} (avg packet loss {:.2}%).",
+                        id, lowered, avg_loss
+                    ));
+                }
+            } else if inner.rf_good_ticks >= 3 && !inner.tier_cap.is_empty() {
+                inner.rf_good_ticks = 0;
+                let ids: Vec<String> = inner.tier_cap.keys().cloned().collect();
+                for id in ids {
+                    match inner.tier_cap.get(&id).map(|s| s.as_str()) {
+                        Some("standard") => {
+                            inner.tier_cap.insert(id.clone(), "high".to_string());
+                        }
+                        _ => {
+                            inner.tier_cap.remove(&id);
+                            logs.push(format!(
+                                "RF protection lifted for {}: full quality restored.",
+                                id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for msg in &logs {
+            self.log("warn", msg);
+        }
+    }
+
+    /// Sets the lab RF-interference level (virtual driver simulation).
+    pub fn set_lab_interference(&self, level: f64) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let level = clamp(level, 0.0, 1.0);
+        driver.set_interference(level)?;
+        let applied = driver
+            .get_adapter_info()
+            .get("driver")
+            .and_then(|v| v.as_str())
+            == Some("virtual");
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.lab_interference = level;
+            if level == 0.0 {
+                inner.rf_bad_ticks = 0;
+                inner.rf_good_ticks = 0;
+            }
+        }
+        let mut o = Json::new_obj();
+        o.obj_set("ok", Json::Bool(true));
+        o.obj_set("level", Json::Num(level));
+        o.obj_set("applied", Json::Bool(applied));
+        Ok(o)
+    }
+
+    /// Measures a device's true pipeline latency and adopts it as the
+    /// device's intrinsic latency (persisted + used by the sync plan).
+    pub fn calibrate_device(&self, device_id: &str) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let measured = round2(driver.measure_latency(device_id)?);
+        let dev = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(idx) = inner
+                .devices_cache
+                .iter()
+                .position(|d| d.dev_id() == device_id)
+            else {
+                return Err(format!("Device {} not found", device_id));
+            };
+            let cloned = {
+                let dev = &mut inner.devices_cache[idx];
+                audio_set(dev, "measuredLatencyMs", Json::Num(measured));
+                audio_set(dev, "intrinsicLatencyMs", Json::Num(measured));
+                dev.clone()
+            };
+            inner.drift_accum.remove(device_id);
+            cloned
+        };
+        self.save_device_pref(&dev);
+        self.recompute_sync(true)?;
+        self.log(
+            "sync",
+            &format!(
+                "Calibrated {} measured latency {}ms.",
+                device_id,
+                format_num(measured)
+            ),
+        );
+        let final_dev = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .devices_cache
+                .iter()
+                .find(|d| d.dev_id() == device_id)
+                .cloned()
+                .ok_or_else(|| format!("Device {} not found", device_id))?
+        };
+        self.emit_device_updated(&final_dev);
+        Ok(final_dev)
     }
 
     pub fn recompute_sync(&self, apply_to_driver: bool) -> Result<(), String> {
@@ -2166,6 +2411,7 @@ impl Engine {
             }
         }
 
+        self.update_rf_protection();
         let _ = self.recompute_sync(false);
         self.apply_drift_compensation(&tick_skews, now);
         let _ = self.emit_snapshot();

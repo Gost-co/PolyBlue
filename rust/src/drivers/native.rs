@@ -81,6 +81,9 @@ struct LinuxState {
     last_combined_key: String,
     notes: Vec<String>,
     scan_generation: u64,
+    /// TTL cache for `bluetoothctl info` output (mac -> (fetchedMs, stdout)),
+    /// so fast watchdog ticks don't respawn a process per device per tick.
+    inspect_cache: std::collections::HashMap<String, (i64, String)>,
 }
 
 pub struct LinuxDriver {
@@ -106,6 +109,7 @@ impl LinuxDriver {
                 last_combined_key: String::new(),
                 notes: Vec::new(),
                 scan_generation: 0,
+                inspect_cache: std::collections::HashMap::new(),
             })),
             scan_child: Arc::new(Mutex::new(None)),
         }
@@ -162,9 +166,31 @@ impl LinuxDriver {
         if !is_valid_mac(mac) {
             return;
         }
-        let info_out = match Self::run_btctl(&["info", mac], 3500) {
-            Ok(o) => o,
-            Err(_) => return,
+        // 1.2s TTL cache on raw `bluetoothctl info` output.
+        let info_out = {
+            let now = now_ms();
+            let hit = self
+                .state
+                .lock()
+                .unwrap()
+                .inspect_cache
+                .get(mac)
+                .filter(|(ts, _)| now - *ts < 1200)
+                .map(|(_, out)| out.clone());
+            match hit {
+                Some(out) => out,
+                None => match Self::run_btctl(&["info", mac], 3500) {
+                    Ok(o) => {
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .inspect_cache
+                            .insert(mac.to_string(), (now, o.clone()));
+                        o
+                    }
+                    Err(_) => return,
+                },
+            }
         };
 
         let existing = self

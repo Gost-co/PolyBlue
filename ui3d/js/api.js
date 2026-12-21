@@ -154,4 +154,10 @@ export class PolyBlueClient {
   deleteGroup(id) { return this.request("DELETE", `/api/groups/${encodeURIComponent(id)}`); }
   patchSettings(patch) { return this.request("PATCH", "/api/settings", patch); }
   registerExternal(id, name) { return this.request("POST", "/api/devices/external", { id, name }); }
+  setInterference(level) { return this.request("POST", "/api/lab/interference", { level }); }
+  calibrateDevice(id) { return this.request("POST", `/api/devices/${encodeURIComponent(id)}/calibrate`, {}); }
+  createDevice(input) { return this.request("POST", "/api/devices", input); }
+  exportConfig() { return this.request("GET", "/api/config/export"); }
+  importConfig(config) { return this.request("POST", "/api/config/import", config); }
+  resetConfig() { return this.request("POST", "/api/config/reset", {}); }
 }

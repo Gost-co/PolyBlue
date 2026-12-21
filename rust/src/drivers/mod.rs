@@ -61,6 +61,26 @@ pub trait BluetoothDriver: Send + Sync {
     fn register_external_device(&self, _input: &Json) -> Result<Json, String> {
         Err("Current driver does not accept browser-paired external devices directly.".to_string())
     }
+
+    /// Creates a brand-new (audio-capable) device from a name/category.
+    /// Real stacks discover hardware instead of inventing it, so only the
+    /// virtual lab driver implements this.
+    fn create_device(&self, _input: &Json) -> Result<Json, String> {
+        Err("Manual device creation is only supported by the Virtual driver.".to_string())
+    }
+
+    /// Sets a simulated RF interference level (0.0–1.0) for lab testing.
+    /// Only the virtual driver models interference; real stacks are
+    /// unaffected (their RF environment is what it is). Default: no-op.
+    fn set_interference(&self, _level: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Measures a device's true pipeline latency (ms) for calibration.
+    /// Default: unsupported — the engine falls back to nominal spec values.
+    fn measure_latency(&self, _device_id: &str) -> Result<f64, String> {
+        Err("Latency calibration is not supported by this driver.".to_string())
+    }
 }
 
 /// Runs a command capturing stdout, with a hard timeout (kills on expiry).

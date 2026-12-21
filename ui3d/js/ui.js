@@ -39,11 +39,17 @@ export class UIPanels {
     this.inspRefs = null;
     this.inspDeviceId = null;
     this.deleteArm = null;
+    this.sparkHistory = [];
+    this.lastSparkTime = null;
+    this.searchQuery = "";
+    this.cfgResetArm = false;
 
     this.bindTopbar();
     this.bindSyncCard();
     this.bindScenes();
     this.bindDevices();
+    this.bindLabSettings();
+    this.bindAddDevice();
     this.bindChrome();
 
     client.on((kind, payload) => {
@@ -216,6 +222,112 @@ export class UIPanels {
     });
 
     $("inspClose").addEventListener("click", () => this.select(null));
+
+    $("deviceSearch").addEventListener("input", (e) => {
+      this.searchQuery = e.target.value.trim().toLowerCase();
+      if (this.client.state) this.renderDeviceList(this.client.state);
+    });
+  }
+
+  // ---------- lab + engine settings ----------
+  bindLabSettings() {
+    const patchSettings = debounce(
+      (p) => this.client.patchSettings(p).catch((e) => this.toast(e.message, "error")),
+      200
+    );
+    const interf = $("setInterference");
+    const sendInterf = debounce(
+      (level) => this.client.setInterference(level).catch((e) => this.toast(e.message, "error")),
+      150
+    );
+    interf.addEventListener("pointerdown", () => { interf.dataset.dragging = "1"; });
+    interf.addEventListener("pointerup", () => { delete interf.dataset.dragging; });
+    interf.addEventListener("input", () => {
+      sliderFill(interf);
+      $("outInterf").textContent = `${interf.value}%`;
+      sendInterf(parseFloat(interf.value) / 100);
+    });
+
+    $("setDriverMode").addEventListener("change", (e) =>
+      this.act(this.client.patchSettings({ driverMode: e.target.value }),
+        (r) => `Driver mode → ${r.driverMode} (hot-swapped)`));
+    $("setLanRemote").addEventListener("change", (e) => patchSettings({ lanRemoteEnabled: e.target.checked }));
+    $("setAutoReconnect").addEventListener("change", (e) => patchSettings({ autoReconnectOnStartup: e.target.checked }));
+
+    const bindRange = (el, outId, fmt, key) => {
+      el.addEventListener("pointerdown", () => { el.dataset.dragging = "1"; });
+      el.addEventListener("pointerup", () => { delete el.dataset.dragging; });
+      el.addEventListener("input", () => {
+        sliderFill(el);
+        $(outId).textContent = fmt(parseFloat(el.value));
+        patchSettings({ [key]: parseFloat(el.value) });
+      });
+    };
+    bindRange($("setStagger"), "outStagger", (v) => `${fmtInt(v)} ms`, "staggerPagingMs");
+    bindRange($("setWatchdog"), "outWatchdog", (v) => `${fmt1(v / 1000)} s`, "watchdogIntervalMs");
+
+    $("btnExportCfg").addEventListener("click", async () => {
+      const cfg = await this.act(this.client.exportConfig());
+      if (!cfg) return;
+      const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "polyblue-config.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.toast("Configuration exported", "ok");
+    });
+
+    $("cfgImportFile").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      let cfg;
+      try { cfg = JSON.parse(await file.text()); }
+      catch { return this.toast("That file is not valid JSON", "error"); }
+      await this.act(this.client.importConfig(cfg), "Configuration imported");
+    });
+
+    $("btnResetCfg").addEventListener("click", async () => {
+      const btn = $("btnResetCfg");
+      if (!this.cfgResetArm) {
+        this.cfgResetArm = true;
+        btn.textContent = "Sure?";
+        btn.classList.add("armed");
+        setTimeout(() => { this.cfgResetArm = false; btn.textContent = "Reset"; btn.classList.remove("armed"); }, 3000);
+        return;
+      }
+      this.cfgResetArm = false;
+      btn.textContent = "Reset";
+      btn.classList.remove("armed");
+      await this.act(this.client.resetConfig(), "Factory defaults restored");
+    });
+  }
+
+  // ---------- manual device creation ----------
+  bindAddDevice() {
+    const form = $("addDeviceForm");
+    $("btnAddDevice").addEventListener("click", () => {
+      form.hidden = !form.hidden;
+      if (!form.hidden) $("newDeviceName").focus();
+    });
+    $("newDeviceCancel").addEventListener("click", () => { form.hidden = true; });
+    const save = async () => {
+      const name = $("newDeviceName").value.trim();
+      if (!name) return this.toast("Name the device first", "error");
+      let category = $("newDeviceType").value;
+      if (category === "buds") category = "earbuds";
+      const dev = await this.act(this.client.createDevice({ name, category }),
+        (r) => `Created ${r.name} (${r.address})`);
+      if (dev) {
+        form.hidden = true;
+        $("newDeviceName").value = "";
+        this.select(dev.id, { fly: false });
+      }
+    };
+    $("newDeviceSave").addEventListener("click", save);
+    $("newDeviceName").addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
   }
 
   bulkIds() {
@@ -284,8 +396,11 @@ export class UIPanels {
   render(state) {
     this.renderHeader(state);
     this.renderSync(state);
+    this.renderSpark(state);
     this.renderScenes(state);
     this.renderDeviceList(state);
+    this.renderSettings(state);
+    this.renderLab(state);
     this.renderInspector(false);
   }
 
@@ -342,6 +457,61 @@ export class UIPanels {
     this.touchSlider($("setMasterVol"), s.masterVolume ?? 82, $("outMasterVol"), (v) => `${fmtInt(v)}%`);
   }
 
+  renderSettings(state) {
+    const s = state.settings || {};
+    const mode = $("setDriverMode");
+    if (document.activeElement !== mode && s.driverMode) mode.value = s.driverMode;
+    const setCheck = (id, v) => { const el = $(id); if (document.activeElement !== el) el.checked = !!v; };
+    setCheck("setLanRemote", s.lanRemoteEnabled);
+    setCheck("setAutoReconnect", s.autoReconnectOnStartup);
+    this.touchSlider($("setStagger"), s.staggerPagingMs ?? 140, $("outStagger"), (v) => `${fmtInt(v)} ms`);
+    this.touchSlider($("setWatchdog"), s.watchdogIntervalMs ?? 2200, $("outWatchdog"), (v) => `${fmt1(v / 1000)} s`);
+  }
+
+  renderLab(state) {
+    const raw = state.diagnostics?.labInterference;
+    const level = clamp(typeof raw === "number" && isFinite(raw) ? raw : 0, 0, 1);
+    this.touchSlider($("setInterference"), Math.round(level * 100), $("outInterf"), (v) => `${fmtInt(v)}%`);
+    const chip = $("labChip");
+    chip.textContent = level === 0 ? "quiet" : level < 0.35 ? "mild" : level < 0.7 ? "busy" : "hostile";
+    chip.className = `chip ${level >= 0.7 ? "drift" : level === 0 ? "locked" : ""}`.trim();
+  }
+
+  renderSpark(state) {
+    if (state.serverTime != null) {
+      if (state.serverTime === this.lastSparkTime) return;
+      this.lastSparkTime = state.serverTime;
+    }
+    const v = state.sync?.maxPhaseErrorMs;
+    if (typeof v !== "number" || !isFinite(v)) return;
+    this.sparkHistory.push(v);
+    if (this.sparkHistory.length > 90) this.sparkHistory.shift();
+    const cv = $("syncSpark");
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+    const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    const data = this.sparkHistory;
+    if (data.length < 2) return;
+    const max = Math.max(2, ...data) * 1.15;
+    const yOf = (p) => H - (p / max) * (H - 8) - 4;
+    ctx.strokeStyle = "rgba(56,189,248,0.35)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(0, yOf(1));
+    ctx.lineTo(W, yOf(1));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = data[data.length - 1] <= 1 ? "#34d399" : "#fbbf24";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    data.forEach((p, i) => {
+      const x = W - (data.length - 1 - i) * (W / 89);
+      i === 0 ? ctx.moveTo(x, yOf(p)) : ctx.lineTo(x, yOf(p));
+    });
+    ctx.stroke();
+  }
+
   renderScenes(state) {
     const groups = state.groups || [];
     $("sceneCount").textContent = groups.length;
@@ -371,8 +541,13 @@ export class UIPanels {
   }
 
   renderDeviceList(state) {
-    const devices = state.devices || [];
-    $("deviceCount").textContent = `${devices.length} found`;
+    const all = state.devices || [];
+    const q = this.searchQuery;
+    const devices = q
+      ? all.filter((d) => [d.displayName, d.name, d.alias, d.id, d.address, d.vendor, d.category, d.audio?.codec]
+          .some((f) => typeof f === "string" && f.toLowerCase().includes(q)))
+      : all;
+    $("deviceCount").textContent = q ? `${devices.length} of ${all.length}` : `${all.length} found`;
     for (const id of [...this.checked]) {
       if (!devices.some((d) => d.id === id)) this.checked.delete(id);
     }
@@ -383,7 +558,9 @@ export class UIPanels {
     }
     const box = $("deviceList");
     if (!devices.length) {
-      box.innerHTML = `<div class="empty-note">No devices in range.<br/>Hit ◎ Scan to discover nearby Bluetooth devices.</div>`;
+      box.innerHTML = q
+        ? `<div class="empty-note">No devices match “${esc(q)}”.</div>`
+        : `<div class="empty-note">No devices in range.<br/>Hit ◎ Scan to discover nearby Bluetooth devices.</div>`;
       return;
     }
     const prevScroll = box.scrollTop;
@@ -483,6 +660,11 @@ export class UIPanels {
           <label>Mid<output data-o="midDb"></output><input type="range" data-f="midDb" min="-12" max="12" step="0.5" /></label>
           <label>Treble<output data-o="trebleDb"></output><input type="range" data-f="trebleDb" min="-12" max="12" step="0.5" /></label>
         </div>
+      </div>
+      <div class="field">
+        <label>Latency calibration</label>
+        <button class="btn btn-ghost btn-sm" data-a="calibrate">⌖ Measure true latency</button>
+        <p class="hint" data-calhint></p>
       </div>` : ""}
       <div class="field">
         <label class="row"><span>Proximity automation</span><input type="checkbox" class="switch" data-f="proxEnabled" /></label>
@@ -511,6 +693,8 @@ export class UIPanels {
     refs.btnPair = body.querySelector('[data-a="pair"]');
     refs.btnFav = body.querySelector('[data-a="fav"]');
     refs.btnForget = body.querySelector('[data-a="forget"]');
+    refs.btnCalibrate = body.querySelector('[data-a="calibrate"]');
+    refs.calHint = body.querySelector("[data-calhint]");
     for (const f of ["alias", "volume", "muted", "manualOffsetMs", "codec", "qualityMode", "routing", "eqPreset",
       "bassDb", "midDb", "trebleDb", "proxEnabled", "autoConnectRssi", "autoDisconnectRssi", "proxReconnect"]) {
       refs[f] = q(f);
@@ -582,6 +766,12 @@ export class UIPanels {
     refs.btnPair.addEventListener("click", () => this.act(
       this.client.pair(id), () => `${dev.name} paired`
     ));
+    if (refs.btnCalibrate) {
+      refs.btnCalibrate.addEventListener("click", () => this.act(
+        this.client.calibrateDevice(id),
+        (r) => `Calibrated — measured ${fmt1(r.audio?.measuredLatencyMs)} ms (stored; overrides spec value)`
+      ));
+    }
     refs.btnFav.addEventListener("click", () => {
       const d = this.client.state.devices.find((x) => x.id === id);
       if (d) patchDev({ favorite: !d.favorite });
@@ -630,6 +820,7 @@ export class UIPanels {
         ["Phase Δ", dev.connected ? `${fmt1(audio.phaseDeltaMs)} ms` : "—"],
         ["Clock drift", dev.connected ? `${fmt1(audio.clockDriftPpm)} ppm` : "—"],
         ["Intrinsic", `${fmt1(audio.intrinsicLatencyMs)} ms`],
+        ...(audio.measuredLatencyMs != null ? [["Measured", `${fmt1(audio.measuredLatencyMs)} ms`]] : []),
       ] : []),
     ];
     r.kv.innerHTML = kv.map(([k, v]) => `<div class="kv"><small>${esc(k)}</small><strong>${esc(v)}</strong></div>`).join("");
@@ -659,6 +850,11 @@ export class UIPanels {
       this.touchSlider(r.bassDb, eq.bassDb ?? 0, r.o_bassDb, (v) => `${fmt1(v)} dB`);
       this.touchSlider(r.midDb, eq.midDb ?? 0, r.o_midDb, (v) => `${fmt1(v)} dB`);
       this.touchSlider(r.trebleDb, eq.trebleDb ?? 0, r.o_trebleDb, (v) => `${fmt1(v)} dB`);
+      if (r.calHint) {
+        r.calHint.textContent = audio.measuredLatencyMs != null
+          ? `Calibrated latency ${fmt1(audio.measuredLatencyMs)} ms overrides the nominal ${audio.codec || ""} spec value. Recalibrate after a codec switch.`
+          : "Uses the nominal spec latency for this codec. Measuring runs a driver loopback and stores the true pipeline latency.";
+      }
     }
     const prox = dev.proximity;
     if (prox) {
