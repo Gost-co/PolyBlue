@@ -26,11 +26,13 @@ Usage:
 
 Environment:
   POLYBLUE_URL   Daemon endpoint (default: http://127.0.0.1:4720)
+  POLYBLUE_TOKEN API token when the daemon runs with POLYBLUE_API_TOKEN
 "#;
 
 struct Client {
     authority: String,
     prefix: String,
+    token: String,
 }
 
 impl Client {
@@ -48,7 +50,12 @@ impl Client {
         if authority.is_empty() {
             return Err("fetch failed".to_string());
         }
-        Ok(Client { authority, prefix })
+        let token = std::env::var("POLYBLUE_TOKEN").unwrap_or_default().trim().to_string();
+        Ok(Client {
+            authority,
+            prefix,
+            token,
+        })
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Json>) -> Result<Json, String> {
@@ -58,12 +65,18 @@ impl Client {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = stream.set_nodelay(true);
         let req_path = format!("{}{}", self.prefix, path);
+        let token_line = if self.token.is_empty() {
+            String::new()
+        } else {
+            format!("X-PolyBlue-Token: {}\r\n", self.token)
+        };
         let head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Requested-With: PolyBlue\r\n{}Connection: close\r\n\r\n",
             method,
             req_path,
             self.authority,
-            body_text.len()
+            body_text.len(),
+            token_line
         );
         stream
             .write_all(format!("{}{}", head, body_text).as_bytes())

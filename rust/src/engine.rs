@@ -2315,6 +2315,12 @@ impl Engine {
         Ok(out)
     }
 
+    /// Emits an audit/security log event to subscribers (used by the
+    /// server for rejected unauthenticated requests).
+    pub fn audit(&self, level: &str, message: &str) {
+        self.log(level, message);
+    }
+
     pub fn subscriber_count(&self) -> usize {
         self.subscribers.lock().unwrap().len()
     }

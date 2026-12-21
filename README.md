@@ -439,6 +439,9 @@ Build standalone OS installers (`packages/desktop/package.json`):
 | `POLYBLUE_PORT` | `4720` | HTTP REST + WebSocket daemon port |
 | `POLYBLUE_DATA_DIR` | `~/.config/polyblue` | Persistent directory for scenes, latency trims, EQ, and device prefs |
 | `POLYBLUE_URL` | `http://127.0.0.1:4720` | Target daemon endpoint used by the `polyblue` CLI |
+| `POLYBLUE_API_TOKEN` | _(unset)_ | When set, `/api/*` (except `GET /api/health`) and `/ws` upgrades require this token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket) |
+| `POLYBLUE_TOKEN` | _(unset)_ | API token sent by the `polyblue` CLI |
+| `POLYBLUE_ALLOWED_HOSTS` | _(loopback/private only)_ | Extra comma-separated Host names accepted on API/WS traffic (DNS-rebinding defense) |
 | `POLYBLUE_UI_URL` | `http://127.0.0.1:4720` | Custom Studio UI URL for the Electron desktop wrapper |
 
 Open `http://<your-lan-ip>:4720` from any phone, tablet, or second computer on the same Wi-Fi network (exact URLs are shown automatically in **System → LAN Companion Remote**).
@@ -532,6 +535,7 @@ Pushes typed real-time events: `snapshot`, `device:updated`, `device:removed`, `
 
 - **100% Local Execution**: PolyBlue runs entirely on your own machine (`localhost` or your private LAN). No analytics, no telemetry beacons, no account sign-ins, and no external API calls.
 - **Strict Input & Hardware Safety**: All native Bluetooth shell arguments validate hardware MAC addresses (`isValidMacAddress`), escape audio card identifiers, and sanitize numeric API/CLI inputs against `NaN` or out-of-range values before touching OS drivers.
+- **Browser-Attack Hardening (Rust daemon)**: cross-origin "simple request" CSRF is rejected server-side (mutating calls from untrusted Origins need a custom header, a JSON content-type, or a valid token — things a forged form post cannot produce); API/WS traffic only accepts loopback/private/`POLYBLUE_ALLOWED_HOSTS` Host names (DNS-rebinding defense); optional token auth via `POLYBLUE_API_TOKEN` covers REST and WebSocket upgrades with throttled audit logging; responses carry `X-Frame-Options: DENY`, a restrictive `Permissions-Policy`, `nosniff`, and `no-referrer`; static serving canonicalizes paths so symlinks cannot escape the UI root.
 - **Hardened Electron Wrapper**: Context isolation is enabled (`contextIsolation: true`, `nodeIntegration: false`) with a minimal read-only preload bridge (`window.polyblueDesktop`).
 - **Responsible Disclosure**: See [SECURITY.md](SECURITY.md) for vulnerability reporting guidelines.
 

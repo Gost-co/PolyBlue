@@ -132,7 +132,12 @@
     <input type="range" id="setStagger" min="40" max="600" step="10" />
     <label class="row"><span>Watchdog interval <output id="outWatchdog">2.2 s</output></span></label>
     <input type="range" id="setWatchdog" min="1000" max="30000" step="100" />
+    <div class="field">
+      <label>API token <span class="hint-inline">(only if the daemon runs with POLYBLUE_API_TOKEN)</span></label>
+      <input type="password" id="setApiToken" placeholder="Leave blank when token auth is off" autocomplete="off" />
+    </div>
     <div class="insp-actions">
+      <button id="btnSaveToken" class="btn btn-ghost btn-sm">Save token &amp; reload</button>
       <button id="btnExportCfg" class="btn btn-ghost btn-sm">⭳ Export</button>
       <label class="btn btn-ghost btn-sm" for="cfgImportFile">⭱ Import</label>
       <input type="file" id="cfgImportFile" accept="application/json,.json" hidden />

@@ -2,7 +2,7 @@
 // inspector, engine log and toasts. All controls call the same REST
 // contract as the React UI; slider PATCHes are debounced and remote
 // telemetry never clobbers a control the user is currently touching.
-import { PolyBlueClient } from "./api.js";
+import { PolyBlueClient, getApiToken, setApiToken } from "./api.js";
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -265,6 +265,14 @@ export class UIPanels {
     $("setAutoReconnect").addEventListener("change", (e) => patchSettings({ autoReconnectOnStartup: e.target.checked }));
     $("setAutoCalibrate").addEventListener("change", (e) => patchSettings({ autoCalibrateOnConnect: e.target.checked }));
     $("setAutoSafety").addEventListener("change", (e) => patchSettings({ autoSafetyBuffer: e.target.checked }));
+
+    const tokenInput = $("setApiToken");
+    if (tokenInput) tokenInput.value = getApiToken();
+    $("btnSaveToken")?.addEventListener("click", () => {
+      setApiToken(tokenInput?.value.trim() || "");
+      this.toast("API token saved — reloading…", "ok");
+      setTimeout(() => location.reload(), 400);
+    });
 
     const bindRange = (el, outId, fmt, key) => {
       el.addEventListener("pointerdown", () => { el.dataset.dragging = "1"; });

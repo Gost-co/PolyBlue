@@ -364,3 +364,4 @@ input[type="range"]::-moz-range-thumb { width: 11px; height: 11px; border-radius
 #labCard .chip { transition: background 0.3s, color 0.3s; }
 #labChip.locked { color: var(--emerald); border-color: rgba(52,211,153,0.5); }
 #labChip.drift { color: var(--amber); border-color: rgba(251,191,36,0.5); }
+.hint-inline { color: var(--text-faint); font-weight: 400; text-transform: none; letter-spacing: 0; }

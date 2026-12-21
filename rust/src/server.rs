@@ -3,6 +3,7 @@
 //! mapping (404 for "not found", else 400), static UI serving with SPA
 //! fallback, and a 30s ping/pong WS heartbeat.
 
+use crate::domain::now_ms;
 use crate::engine::Engine;
 use crate::json::Json;
 use std::collections::HashMap;
@@ -10,8 +11,8 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const BODY_LIMIT: usize = 1_048_576;
@@ -36,6 +37,150 @@ fn record_route_latency(started: Instant) {
     METRICS_ROUTE_MAX_NS.fetch_max(ns, Ordering::Relaxed);
 }
 
+/// Optional API token (`POLYBLUE_API_TOKEN` env var, set once in `serve`).
+/// Empty means token auth is disabled (the historical open-LAN behavior).
+static API_TOKEN: OnceLock<String> = OnceLock::new();
+/// Extra allowed Host names (`POLYBLUE_ALLOWED_HOSTS`, comma-separated).
+static ALLOWED_HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+static METRICS_AUTH_FAILURES: AtomicU64 = AtomicU64::new(0);
+static LAST_AUTH_AUDIT_MS: AtomicI64 = AtomicI64::new(0);
+
+fn expected_token() -> &'static str {
+    API_TOKEN.get().map(|s| s.as_str()).unwrap_or("")
+}
+
+fn token_required() -> bool {
+    !expected_token().is_empty()
+}
+
+/// Constant-time-ish token comparison (no early exit on mismatch).
+fn token_ok(provided: Option<&str>, expected: &str) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let Some(p) = provided else {
+        return false;
+    };
+    let (a, b) = (p.as_bytes(), expected.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u32;
+    for i in 0..a.len().max(b.len()) {
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as u32;
+    }
+    diff == 0
+}
+
+/// Extracts the client token from `X-PolyBlue-Token`, `Authorization:
+/// Bearer …`, or the WS-friendly `?token=` query parameter.
+fn request_token(req: &Request) -> Option<String> {
+    if let Some(v) = req.header("x-polyblue-token") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(v) = req.header("authorization") {
+        if let Some(t) = v.trim().strip_prefix("Bearer ") {
+            let t = t.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    if !req.query.is_empty() {
+        for pair in req.query.split('&') {
+            if let Some(v) = pair.strip_prefix("token=") {
+                let decoded = percent_decode(v);
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn host_hostname(host_header: &str) -> String {
+    let h = host_header.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_string();
+    }
+    h.split(':').next().unwrap_or("").to_string()
+}
+
+fn host_allowed_in(host_header: &str, extra_allowlist: &[String]) -> bool {
+    if host_header.trim().is_empty() {
+        return true; // HTTP/1.0-style request without Host: nothing to check.
+    }
+    let hostname = host_hostname(host_header).to_lowercase();
+    if extra_allowlist
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&hostname))
+    {
+        return true;
+    }
+    is_private_or_loopback_host(&hostname)
+}
+
+fn host_allowed(host_header: &str) -> bool {
+    let empty: &[String] = &[];
+    let extra = ALLOWED_HOSTS.get().map(|v| v.as_slice()).unwrap_or(empty);
+    host_allowed_in(host_header, extra)
+}
+
+/// CSRF guard for mutating API calls: a browser request whose Origin is
+/// present but untrusted is blocked unless it carries proof a "simple"
+/// cross-origin request cannot forge — a custom header, a JSON
+/// content-type (both force a CORS preflight), or a valid API token.
+/// Same-origin and non-browser clients (no Origin) are unaffected.
+fn csrf_blocked(req: &Request, allowed_origin: Option<&str>, token_valid: bool) -> bool {
+    if allowed_origin.is_some() || !req.path.starts_with("/api") {
+        return false;
+    }
+    if req.header("origin").is_none() {
+        return false;
+    }
+    if !matches!(req.method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE") {
+        return false;
+    }
+    if token_valid {
+        return false;
+    }
+    if req.header("x-requested-with").is_some() {
+        return false;
+    }
+    if req
+        .header("content-type")
+        .map(|v| v.contains("application/json"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
+/// Audit-logs rejected token attempts to the engine log (throttled to one
+/// entry per minute so scanners can't flood subscribers).
+fn audit_auth_failure(engine: &Engine, remote: &SocketAddr) {
+    let now = now_ms();
+    let mut last = LAST_AUTH_AUDIT_MS.load(Ordering::Relaxed);
+    loop {
+        if now - last < 60_000 {
+            return;
+        }
+        match LAST_AUTH_AUDIT_MS.compare_exchange_weak(last, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(cur) => last = cur,
+        }
+    }
+    engine.audit(
+        "warn",
+        &format!(
+            "Rejected unauthenticated API request from {}.",
+            remote.ip()
+        ),
+    );
+}
+
 fn record_metrics(status: u16, bytes: u64, req: &Request) {
     METRICS_REQUESTS.fetch_add(1, Ordering::Relaxed);
     METRICS_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -57,6 +202,23 @@ fn record_metrics(status: u16, bytes: u64, req: &Request) {
 
 /// Binds the listener, prints the TS-parity startup lines, then serves forever.
 pub fn serve(engine: Arc<Engine>, host: &str, port: i64) -> Result<(), String> {
+    let _ = API_TOKEN.set(
+        std::env::var("POLYBLUE_API_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    );
+    let _ = ALLOWED_HOSTS.set(
+        std::env::var("POLYBLUE_ALLOWED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
+    if token_required() {
+        println!("[polyblue] API token auth enabled (POLYBLUE_API_TOKEN)");
+    }
     let listener = TcpListener::bind((host, port as u16))
         .map_err(|e| format!("listen EADDRINUSE or permission error: {}", e))?;
     let bound_port = listener.local_addr().map(|a| a.port() as i64).unwrap_or(port);
@@ -206,6 +368,7 @@ fn resolve_ui_dir() -> Option<PathBuf> {
 struct Request {
     method: String,
     path: String,
+    query: String,
     http10: bool,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -401,13 +564,21 @@ fn read_request(reader: &mut impl BufRead, remote: SocketAddr) -> Option<Request
             let value = line[colon + 1..].trim().to_string();
             headers.push((name, value));
         }
-        if headers.len() > 200 {
+        if headers.len() > 64 {
             return None;
         }
     }
 
-    let path = target.split('?').next().unwrap_or("").to_string();
-    let path = if path.is_empty() { "/".to_string() } else { path };
+    let (path_part, query_part) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target.as_str(), ""),
+    };
+    let path = if path_part.is_empty() {
+        "/".to_string()
+    } else {
+        path_part.to_string()
+    };
+    let query = query_part.to_string();
 
     let mut body = Vec::new();
     let mut body_too_large = false;
@@ -438,6 +609,7 @@ fn read_request(reader: &mut impl BufRead, remote: SocketAddr) -> Option<Request
     Some(Request {
         method,
         path,
+        query,
         http10,
         headers,
         body,
@@ -578,11 +750,39 @@ fn handle_connection(
             continue;
         }
 
+        // Host allowlist (DNS-rebinding defense): API/WS traffic must
+        // arrive on a loopback/private/.local host (or an explicitly
+        // configured POLYBLUE_ALLOWED_HOSTS entry).
+        if (req.path.starts_with("/api") || req.path == "/ws") && !host_allowed(&host_hdr) {
+            METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
+            let resp = Response::error(403, "Host not allowed");
+            let _ = write_response(&mut writer, &req, resp, None, true);
+            break;
+        }
+
+        // CSRF guard for mutating API calls (see csrf_blocked).
+        {
+            let token_valid = token_required() && token_ok(request_token(&req).as_deref(), expected_token());
+            if csrf_blocked(&req, allowed_origin.as_deref(), token_valid) {
+                METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
+                let resp = Response::error(403, "Cross-origin request blocked");
+                let _ = write_response(&mut writer, &req, resp, None, true);
+                break;
+            }
+        }
+
         // WebSocket upgrade (path /ws) — handled before the LAN gate because
         // the TS gate for sockets runs inside the ws connection handler.
         // Long-lived sockets get a dedicated thread so they never hold a
         // pool worker; the socket timeout is reset to blocking first.
         if is_ws_upgrade(&req) {
+            if token_required() && !token_ok(request_token(&req).as_deref(), expected_token()) {
+                METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
+                audit_auth_failure(&engine, &req.remote);
+                let resp = Response::error(401, "API token required or invalid");
+                let _ = write_response(&mut writer, &req, resp, None, true);
+                return;
+            }
             if writer.flush().is_err() {
                 return;
             }
@@ -606,6 +806,20 @@ fn handle_connection(
             .unwrap_or(true);
         if !lan_enabled && !is_loopback_remote(&req.remote) {
             let resp = Response::error(403, "LAN Companion Remote is disabled in PolyBlue Settings.");
+            let _ = write_response(&mut writer, &req, resp, allowed_origin.as_deref(), true);
+            break;
+        }
+
+        // Optional API-token auth (POLYBLUE_API_TOKEN). Health stays open
+        // for liveness probes; everything else under /api needs the token.
+        if token_required()
+            && req.path.starts_with("/api")
+            && !(req.method == "GET" && req.path == "/api/health")
+            && !token_ok(request_token(&req).as_deref(), expected_token())
+        {
+            METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
+            audit_auth_failure(&engine, &req.remote);
+            let resp = Response::error(401, "API token required or invalid");
             let _ = write_response(&mut writer, &req, resp, allowed_origin.as_deref(), true);
             break;
         }
@@ -635,6 +849,7 @@ fn status_text(status: u16) -> &'static str {
         204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
@@ -669,6 +884,8 @@ fn write_response_with_len(
     head.push_str(&format!("Content-Length: {}\r\n", len));
     head.push_str("X-Content-Type-Options: nosniff\r\n");
     head.push_str("Referrer-Policy: no-referrer\r\n");
+    head.push_str("X-Frame-Options: DENY\r\n");
+    head.push_str("Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(self)\r\n");
     if req.path.starts_with("/api") {
         head.push_str("Cache-Control: no-store\r\n");
     }
@@ -807,6 +1024,11 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
         o.obj_set(
             "wsSubscribers",
             Json::Num(engine.subscriber_count() as f64),
+        );
+        o.obj_set("tokenAuthEnabled", Json::Bool(token_required()));
+        o.obj_set(
+            "authFailures",
+            Json::Num(METRICS_AUTH_FAILURES.load(Ordering::Relaxed) as f64),
         );
         let route_count = METRICS_ROUTE_COUNT.load(Ordering::Relaxed);
         let route_avg_ms = if route_count > 0 {
@@ -1128,12 +1350,35 @@ fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request, cache: &StaticCach
         parts.push(part.to_string());
     }
     let target = parts.iter().fold(ui_dir.to_path_buf(), |acc, p| acc.join(p));
+    // Symlink-escape guard: the canonicalized target must stay inside the
+    // canonicalized UI root (percent-decoded ".." is already rejected above).
+    let within_root = |candidate: &Path| -> bool {
+        match (ui_dir.canonicalize(), candidate.canonicalize()) {
+            (Ok(base), Ok(canon)) => canon.starts_with(&base),
+            _ => false,
+        }
+    };
+    let forbidden = || {
+        Some(Response {
+            status: 403,
+            body: Body::Bytes(b"Forbidden".to_vec()),
+            content_type: Some("text/plain; charset=utf-8"),
+            extra_headers: Vec::new(),
+            force_close: false,
+        })
+    };
     if target.is_file() {
+        if !within_root(&target) {
+            return forbidden();
+        }
         return serve_file(&target, req, cache);
     }
     if target.is_dir() {
         let index = target.join("index.html");
         if index.is_file() {
+            if !within_root(&index) {
+                return forbidden();
+            }
             return serve_file(&index, req, cache);
         }
     }
@@ -1668,6 +1913,81 @@ mod tests {
         assert!(!cors_origin_allowed("https://8.8.8.8", "localhost:4720"));
         assert!(cors_origin_allowed("http://myhost:9999", "myhost:4720"));
         assert!(!cors_origin_allowed("null", "localhost:4720"));
+    }
+
+    fn test_req(method: &str, path: &str, headers: &[(&str, &str)]) -> Request {
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            http10: false,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+            body_too_large: false,
+            remote: "127.0.0.1:9".parse().expect("loopback"),
+        }
+    }
+
+    #[test]
+    fn token_matching() {
+        assert!(token_ok(None, "")); // auth disabled
+        assert!(token_ok(Some("s3cret"), "s3cret"));
+        assert!(!token_ok(Some("s3cret"), "s3cret!"));
+        assert!(!token_ok(Some("s3cre"), "s3cret"));
+        assert!(!token_ok(Some(""), "s3cret"));
+        assert!(!token_ok(None, "s3cret"));
+    }
+
+    #[test]
+    fn csrf_guard_blocks_only_forgeable_requests() {
+        // Cross-origin form-style POST (no custom header, no JSON) -> blocked.
+        let form = test_req(
+            "POST",
+            "/api/sync/auto-align",
+            &[("origin", "https://evil.example"), ("content-type", "text/plain")],
+        );
+        assert!(csrf_blocked(&form, None, false));
+        // JSON content-type forces a CORS preflight cross-origin -> allowed.
+        let json_req = test_req(
+            "POST",
+            "/api/sync/auto-align",
+            &[("origin", "https://evil.example"), ("content-type", "application/json")],
+        );
+        assert!(!csrf_blocked(&json_req, None, false));
+        // Custom header (also preflight-forcing) -> allowed.
+        let custom = test_req(
+            "DELETE",
+            "/api/devices/AA:BB",
+            &[("origin", "https://evil.example"), ("x-requested-with", "PolyBlue")],
+        );
+        assert!(!csrf_blocked(&custom, None, false));
+        // Allowed origin -> allowed.
+        assert!(!csrf_blocked(&form, Some("https://evil.example"), false));
+        // No Origin (CLI/curl) -> allowed.
+        let cli = test_req("POST", "/api/sync/auto-align", &[]);
+        assert!(!csrf_blocked(&cli, None, false));
+        // GETs are never blocked; valid token bypasses.
+        let get = test_req("GET", "/api/state", &[("origin", "https://evil.example")]);
+        assert!(!csrf_blocked(&get, None, false));
+        assert!(!csrf_blocked(&form, None, true));
+    }
+
+    #[test]
+    fn host_allowlist_blocks_rebinding() {
+        let none: &[String] = &[];
+        assert!(host_allowed_in("127.0.0.1:4720", none));
+        assert!(host_allowed_in("localhost:4720", none));
+        assert!(host_allowed_in("192.168.1.5:4720", none));
+        assert!(host_allowed_in("[::1]:4720", none));
+        assert!(host_allowed_in("", none)); // no Host header: nothing to check
+        assert!(!host_allowed_in("evil.example:4720", none));
+        assert!(!host_allowed_in("8.8.8.8:4720", none));
+        let extra = vec!["polyblue.lan".to_string(), "myhost".to_string()];
+        assert!(host_allowed_in("myhost:4720", &extra));
+        assert!(host_allowed_in("POLYBLUE.LAN:4720", &extra));
     }
 
     #[test]

@@ -9,6 +9,17 @@ const WS_BASE = sameOrigin
   ? `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`
   : `ws://${location.hostname}:4720`;
 
+/// Optional daemon API token (`POLYBLUE_API_TOKEN`), kept in localStorage.
+export function getApiToken() {
+  try { return localStorage.getItem("polyblue-token") || ""; } catch { return ""; }
+}
+export function setApiToken(token) {
+  try {
+    if (token) localStorage.setItem("polyblue-token", token);
+    else localStorage.removeItem("polyblue-token");
+  } catch { /* private mode: token simply won't persist */ }
+}
+
 export class PolyBlueClient {
   constructor() {
     this.state = null;
@@ -33,9 +44,13 @@ export class PolyBlueClient {
 
   // ---------- transport ----------
   async request(method, path, body) {
+    const headers = { "X-Requested-With": "PolyBlue" };
+    if (body) headers["Content-Type"] = "application/json";
+    const tok = getApiToken();
+    if (tok) headers["X-PolyBlue-Token"] = tok;
     const res = await fetch(`${API_BASE}${path}`, {
       method,
-      headers: body ? { "Content-Type": "application/json" } : undefined,
+      headers,
       body: body ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
@@ -54,7 +69,8 @@ export class PolyBlueClient {
 
   connectWs() {
     try {
-      const ws = new WebSocket(`${WS_BASE}/ws`);
+      const tok = getApiToken();
+      const ws = new WebSocket(tok ? `${WS_BASE}/ws?token=${encodeURIComponent(tok)}` : `${WS_BASE}/ws`);
       this.ws = ws;
       ws.onopen = () => {
         this.connected = true;
