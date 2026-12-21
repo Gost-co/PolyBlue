@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Layers, Link2, Moon, Radar, Search, Settings, Sparkles, Unlink } from 'lucide-react';
+import { House, Info, Layers, Link2, Moon, Radar, Search, Settings, Sparkles, Unlink } from 'lucide-react';
 import type { PolyBlueSnapshot } from '@polyblue/shared';
 import type { NavTab } from './Sidebar';
 
@@ -50,6 +50,14 @@ export function CommandPalette({
 
   const actions = useMemo<ActionItem[]>(() => {
     const items: ActionItem[] = [
+      {
+        id: 'go-home',
+        label: 'Open Home Overview',
+        hint: 'Connections and sync status',
+        category: 'Navigate',
+        run: () => onSelectTab('home'),
+        icon: House
+      },
       {
         id: 'scan',
         label: 'Scan for Nearby Bluetooth Devices',
@@ -108,6 +116,14 @@ export function CommandPalette({
         category: 'Settings',
         run: () => onSelectTab('diagnostics'),
         icon: Settings
+      },
+      {
+        id: 'go-about',
+        label: 'About PolyBlue',
+        hint: 'Local-first Bluetooth audio control',
+        category: 'Navigate',
+        run: () => onSelectTab('about'),
+        icon: Info
       },
       {
         id: 'toggle-theme',

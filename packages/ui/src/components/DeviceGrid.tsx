@@ -140,14 +140,11 @@ export function DeviceGrid({
             <span className={`w-1.5 h-1.5 rounded-full ${adapter.powered ? 'bg-emerald-400 pb-live-dot' : 'bg-rose-400'}`} />
             PolyBlue Studio <span className="text-slate-300 dark:text-slate-600">/</span> Devices
           </div>
-          <h2 className="mt-2 text-[32px] sm:text-[40px] leading-[1.02] font-semibold tracking-[-0.04em] text-slate-900 dark:text-white">
-            Your devices,{' '}
-            <span className="bg-gradient-to-r from-sky-400 via-cyan-400 to-emerald-400 bg-clip-text text-transparent">
-              in sync.
-            </span>
+          <h2 className="mt-2 text-[30px] sm:text-[34px] leading-[1.08] font-semibold tracking-[-0.035em] text-slate-900 dark:text-white">
+            Device overview
           </h2>
-          <p className="mt-2.5 text-sm text-slate-500 dark:text-slate-400">
-            Every connection, signal and audio link — one calm control plane.
+          <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+            Manage nearby Bluetooth hardware, active audio routes and saved setups.
           </p>
         </div>
         <div className="flex items-center gap-3 self-start sm:self-auto px-4 py-3 rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-white/80 dark:bg-white/[0.03] backdrop-blur">
@@ -169,7 +166,7 @@ export function DeviceGrid({
 
       {/* Top KPI Summary Strip */}
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-        <div className="pb-kpi-card relative overflow-hidden p-4 sm:p-5 rounded-2xl border border-cyan-400/20 bg-gradient-to-br from-[#0c2233] via-[#0a141f] to-[#071018] text-white shadow-[0_12px_36px_rgb(14_116_144/0.22)]">
+        <div className="pb-kpi-card pb-kpi-primary relative overflow-hidden p-4 sm:p-5 rounded-2xl border border-cyan-400/20 text-white shadow-[0_12px_36px_rgb(14_116_144/0.22)]">
           <div className="pointer-events-none absolute -right-10 -bottom-14 w-44 h-44 rounded-full border border-cyan-300/20 shadow-[0_0_0_16px_rgb(103_232_249/0.05),0_0_0_34px_rgb(103_232_249/0.03)]" />
           <div className="relative flex items-center justify-between text-xs text-cyan-100/70">
             <span>Simultaneous Links</span>

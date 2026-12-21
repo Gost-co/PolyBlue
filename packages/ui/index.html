@@ -4,14 +4,14 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <script>
-      // Apply the saved theme before first paint to avoid a flash of the wrong
-      // colour scheme. Default is the dark desktop theme.
+      // Apply the saved theme before first paint to avoid a flash. Day is the
+      // first-run default; users can switch to night from the Studio header.
       (function () {
-        var dark = true;
+        var dark = false;
         try {
-          dark = window.localStorage.getItem('polyblue:theme') !== 'light';
+          dark = window.localStorage.getItem('polyblue:theme-v2') === 'dark';
         } catch (e) {
-          dark = true;
+          dark = false;
         }
         document.documentElement.classList.toggle('dark', dark);
         document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
@@ -40,7 +40,7 @@
       content="Open-source simultaneous multi-Bluetooth audio router, latency alignment engine, channel splitter, and RF proximity radar for Windows, Linux, and macOS."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="theme-color" content="#080a0f" />
+    <meta name="theme-color" content="#f4f6f8" />
     <meta name="color-scheme" content="dark light" />
     <script type="application/ld+json">
       {

@@ -2,6 +2,8 @@ import {
   AlertTriangle,
   Bluetooth,
   BluetoothConnected,
+  House,
+  Info,
   Layers,
   Play,
   Radar,
@@ -12,7 +14,7 @@ import {
 import type { PolyBlueSnapshot } from '@polyblue/shared';
 import type { ActivityLogEntry } from '../hooks/usePolyBlue';
 
-export type NavTab = 'devices' | 'sync' | 'radar' | 'groups' | 'diagnostics';
+export type NavTab = 'home' | 'devices' | 'sync' | 'radar' | 'groups' | 'diagnostics' | 'about';
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -23,11 +25,13 @@ interface SidebarProps {
 }
 
 export const NAV_ITEMS: Array<{ id: NavTab; label: string; desc: string; shortcut: string; icon: typeof BluetoothConnected }> = [
+  { id: 'home', label: 'Home', desc: 'Connection overview', shortcut: 'H', icon: House },
   { id: 'devices', label: 'Devices', desc: 'Multi-connect hub', shortcut: '1', icon: BluetoothConnected },
   { id: 'sync', label: 'Sync Studio', desc: 'Zero-drift audio', shortcut: '2', icon: Sliders },
   { id: 'radar', label: 'RF Radar', desc: 'Spatial & signal', shortcut: '3', icon: Radar },
   { id: 'groups', label: 'Scenes', desc: 'One-click presets', shortcut: '4', icon: Layers },
-  { id: 'diagnostics', label: 'Settings', desc: 'Drivers, LAN & prefs', shortcut: '5', icon: Settings }
+  { id: 'diagnostics', label: 'Settings', desc: 'Drivers, LAN & prefs', shortcut: '5', icon: Settings },
+  { id: 'about', label: 'About', desc: 'PolyBlue overview', shortcut: 'A', icon: Info }
 ];
 
 const ACCENT_DOT: Record<string, string> = {
@@ -69,7 +73,7 @@ export function Sidebar({ activeTab, onSelectTab, snapshot, logs, onActivateGrou
         </div>
 
         {/* Primary Navigation */}
-        <nav className="grid grid-cols-5 lg:grid-cols-1 gap-1" aria-label="Primary">
+        <nav className="grid grid-cols-7 lg:grid-cols-1 gap-1" aria-label="Primary">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

@@ -4,14 +4,15 @@ import type { BluetoothDevice } from '@polyblue/shared';
 import { CommandPalette } from './components/CommandPalette';
 import { DeviceGrid } from './components/DeviceGrid';
 import { Header } from './components/Header';
+import { AboutPanel, HomeDashboard } from './components/HomeDashboard';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { Sidebar, NAV_ITEMS, type NavTab } from './components/Sidebar';
 import { usePolyBlue } from './hooks/usePolyBlue';
 import { useWebBluetooth } from './hooks/useWebBluetooth';
 import type { DevicePatch } from './hooks/usePolyBlue';
 
-// Heavyweight workspaces load on demand so the first paint stays light and the
-// Devices hub (the default tab) never pays for canvas/EQ/diagnostics code.
+// Heavy workspaces load on demand so the Home/Devices views stay lean and
+// neither pays for canvas, EQ, or diagnostics code until those tabs are opened.
 const SyncStudio = lazy(() =>
   import('./components/SyncStudio').then((m) => ({ default: m.SyncStudio }))
 );
@@ -29,9 +30,9 @@ function readInitialTheme(): boolean {
     return document.documentElement.classList.contains('dark');
   }
   try {
-    return window.localStorage.getItem('polyblue:theme') !== 'light';
+    return window.localStorage.getItem('polyblue:theme-v2') === 'dark';
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -53,7 +54,7 @@ export function App() {
   const pb = usePolyBlue();
   const webBt = useWebBluetooth(pb.registerExternalDevice);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('devices');
+  const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [darkMode, setDarkMode] = useState<boolean>(readInitialTheme);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [inspectedDeviceId, setInspectedDeviceId] = useState<string | null>(null);
@@ -63,8 +64,9 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     document.documentElement.style.colorScheme = darkMode ? 'dark' : 'light';
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', darkMode ? '#0a0e13' : '#f4f6f8');
     try {
-      window.localStorage.setItem('polyblue:theme', darkMode ? 'dark' : 'light');
+      window.localStorage.setItem('polyblue:theme-v2', darkMode ? 'dark' : 'light');
     } catch {
       // Ignore storage restriction
     }
@@ -81,7 +83,7 @@ export function App() {
       const pct = max > min ? ((Number(el.value) - min) / (max - min)) * 100 : 0;
       el.style.setProperty('--pb-fill', `${Math.max(0, Math.min(100, pct))}%`);
     });
-  });
+  }, [activeTab, pb.snapshot]);
 
   // Prune stale selections when devices disappear (forgotten / out of range).
   const deviceIdsKey = useMemo(
@@ -106,7 +108,7 @@ export function App() {
         setPaletteOpen((open) => !open);
         return;
       }
-      // Number shortcuts 1–5 switch workspaces (ignored while typing).
+      // Workspace shortcuts are shown beside each navigation label.
       const target = e.target as HTMLElement | null;
       const typing =
         target &&
@@ -115,10 +117,8 @@ export function App() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
-      const index = Number.parseInt(e.key, 10) - 1;
-      if (index >= 0 && index < NAV_ITEMS.length) {
-        setActiveTab(NAV_ITEMS[index].id);
-      }
+      const item = NAV_ITEMS.find((entry) => entry.shortcut.toLowerCase() === e.key.toLowerCase());
+      if (item) setActiveTab(item.id);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -145,7 +145,7 @@ export function App() {
 
   if (!pb.snapshot) {
     return (
-      <div className="pb-shell-bg min-h-dvh text-slate-200 flex items-center justify-center p-6">
+      <div className="pb-shell-bg min-h-dvh text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
         <div className="text-center space-y-3 max-w-sm pb-fade-up">
           <div className="w-14 h-14 rounded-[18px] bg-cyan-500/10 border border-cyan-400/25 flex items-center justify-center mx-auto shadow-[0_0_36px_rgb(56_189_248/0.2)]">
             <Bluetooth className="w-7 h-7 text-cyan-400 animate-pulse" />
@@ -239,6 +239,18 @@ export function App() {
             )}
 
             <div key={activeTab} className="pb-fade-up">
+              {activeTab === 'home' && (
+                <HomeDashboard
+                  snapshot={snapshot}
+                  onScan={() => void pb.startScan(8000)}
+                  onInspectDevice={inspectDevice}
+                  onDisconnectMany={(ids) => void pb.disconnectMany(ids)}
+                  onAutoAlign={() => void pb.autoAlignAll()}
+                  onOpenDevices={() => setActiveTab('devices')}
+                  onOpenSyncStudio={() => setActiveTab('sync')}
+                />
+              )}
+              {activeTab === 'about' && <AboutPanel />}
               {activeTab === 'devices' && (
                 <DeviceGrid
                   snapshot={snapshot}
