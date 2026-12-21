@@ -5,6 +5,7 @@ All notable changes to PolyBlue are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Added **PolyBlue 3D** (`ui3d/`): a hand-written HTML/CSS/vanilla-JS + Three.js command-center UI with no build step. A glowing master-clock core anchors orbiting device nodes (radar angle + estimated distance), connected audio streams draw latency beams with travelling packets coloured by live phase error, and every control (connect/disconnect, volume/offset/codec/EQ/routing, proximity automation, sync settings, scenes, scan/power) drives the same daemon REST/WebSocket contract. Serve it with `POLYBLUE_UI_DIR=ui3d`; Three.js 0.188 is vendored under `ui3d/vendor/`.
 - Added a complete single-binary Rust port of the daemon and CLI under `rust/` (std-only, zero external crates): byte-compatible REST + WebSocket API on `:4720`, virtual/native (BlueZ+PipeWire, WinRT/WASAPI, CoreAudio) drivers, the same zero-drift sync engine and persistence, and the `polyblue` CLI commands. The React UI build is served as static assets by the Rust binary (`POLYBLUE_UI_DIR` overridable). The TypeScript implementation remains in `packages/` as the reference implementation.
 - Added `docs/SECTIONS.md`, an in-depth guide to every Studio section, its controls, state flow, persistence model, and recommended workflows.
 - Linked the new Studio section guide from the README "About Every Studio Section" overview.

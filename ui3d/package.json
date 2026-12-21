@@ -1,0 +1,13 @@
+{
+  "name": "polyblue-ui3d",
+  "version": "1.1.0",
+  "private": true,
+  "description": "PolyBlue 3D command center — hand-written HTML/CSS/vanilla-JS modules + vendored Three.js (no build step). Served by the Rust daemon via POLYBLUE_UI_DIR=ui3d.",
+  "type": "module",
+  "dependencies": {
+    "three": "^0.188.0"
+  },
+  "scripts": {
+    "vendor": "cp node_modules/three/build/three.module.js vendor/three.module.js && cp node_modules/three/examples/jsm/controls/OrbitControls.js vendor/addons/controls/OrbitControls.js"
+  }
+}

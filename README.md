@@ -337,6 +337,17 @@ cargo build --release --manifest-path rust/Cargo.toml
 
 Build the UI first (`npm run build`) so `packages/ui/dist` exists, or point `POLYBLUE_UI_DIR` at any static build. The TypeScript daemon under `packages/daemon` remains the reference implementation.
 
+#### PolyBlue 3D UI (HTML/CSS/JS + Three.js, no build step)
+
+An alternative front-end lives in [`ui3d/`](ui3d/index.html): hand-written HTML, CSS and vanilla-JS modules with a vendored Three.js scene (orbiting piconet core, device nodes on radar rings, latency beams coloured by phase error). Serve it from the Rust daemon:
+
+```bash
+POLYBLUE_UI_DIR=$PWD/ui3d ./rust/target/release/polyblue
+# then open http://localhost:4720
+```
+
+Three.js is vendored under `ui3d/vendor/` (`npm run vendor` inside `ui3d/` refreshes it after `npm install`).
+
 ---
 
 ### Platform-Specific Native Setup
