@@ -136,6 +136,13 @@ export function App() {
     setActiveTab('groups');
   }, []);
 
+  // NOTE: must stay above the loading early-return below — hooks cannot be
+  // called conditionally or after a return (Rules of Hooks).
+  const updateDevice = useCallback(
+    (id: string, patch: DevicePatch) => pb.updateDevice(id, patch),
+    [pb.updateDevice]
+  );
+
   if (!pb.snapshot) {
     return (
       <div className="pb-shell-bg min-h-dvh text-slate-200 flex items-center justify-center p-6">
@@ -170,11 +177,6 @@ export function App() {
   const inspectedDevice = inspectedDeviceId
     ? (snapshot.devices.find((d) => d.id === inspectedDeviceId) ?? null)
     : null;
-
-  const updateDevice = useCallback(
-    (id: string, patch: DevicePatch) => pb.updateDevice(id, patch),
-    [pb.updateDevice]
-  );
 
   return (
     <div className="pb-shell-bg h-dvh flex flex-col lg:flex-row overflow-hidden text-slate-900 dark:text-slate-100">

@@ -4,6 +4,11 @@ All notable changes to PolyBlue are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Vendored the missing `three.core.js` sibling required by Three.js 0.188's `three.module.js` (and added it to the `ui3d` `vendor` refresh script): the PolyBlue 3D UI previously hung forever on its “Establishing Piconet Uplink…” splash because the SPA fallback served HTML for the missing module. The 3D UI now boots fully.
+- Fixed a React hooks-order crash in the Studio UI (`App.tsx`): `updateDevice` was called after the loading-screen early return, so the app crashed with “Rendered more hooks than during the previous render” as soon as the first snapshot arrived. The callback now sits above the early return.
+- Rewrote `README.md` as the complete project guide: real UI screenshots, download/build/run instructions for every surface (Rust daemon, TypeScript stack, Electron, CLI), and a feature-by-feature reference.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added
