@@ -4,6 +4,22 @@ All notable changes to PolyBlue are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- Added zero-downtime **API token rotation** with `POLYBLUE_API_TOKEN_PREVIOUS`: both current and previous tokens are accepted during migration, previous-token usage is throttled into the audit trail, and `/api/security` plus `/api/capabilities` surface rotation state and guidance.
+- Added a **persistent JSON-lines security audit log** (`<data-dir>/audit.log`, rotated at approximately 1 MiB) alongside the bounded in-memory audit ring. Persistence is best-effort and does not block request handling on I/O failures.
+- Added Prometheus text exposition at **`GET /metrics`** with request/error/auth/rate-limit counters, uptime, route latency, websocket subscriber count, and retained audit-event gauge. It uses the same Host, rate-limit, and API-token gates as the API.
+
+### Changed
+- Precomputed static-page CSP hashes when assets enter the cache instead of recalculating them for each request, and raised cached gzip compression to level 9 for smaller static transfers.
+- Refined the 3D command center with layered aurora ambience, glass depth, keyboard affordance for the command palette, tactile interaction states, and reduced-motion/accessibility polish.
+- Refined the Studio visual system with deeper ambient light, telemetry typography, accent-elevated KPI cards, and tactile range controls.
+- Polished the Electron Studio window with a larger canvas, Windows acrylic backdrop, smoother first-show transition, application identity, and unthrottled background telemetry rendering.
+
+### Security
+- Preserved the existing CSRF behavior in open-auth mode: an absent API token cannot be treated as CSRF proof; only a configured, valid current or rotation token satisfies that guard.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added

@@ -142,6 +142,7 @@ static LAST_AUTH_AUDIT_MS: AtomicI64 = AtomicI64::new(0);
 // rejects), exposed read-only at GET /api/audit.
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct AuditEvent {
     ts_ms: i64,
     kind: String,
@@ -157,16 +158,65 @@ fn audit_ring() -> &'static Mutex<VecDeque<AuditEvent>> {
 }
 
 fn record_audit(kind: &str, ip: IpAddr, detail: &str) {
-    let mut ring = audit_ring().lock().unwrap();
-    if ring.len() >= AUDIT_CAPACITY {
-        ring.pop_front();
-    }
-    ring.push_back(AuditEvent {
+    let ev = AuditEvent {
         ts_ms: now_ms(),
         kind: kind.to_string(),
         ip: ip.to_string(),
         detail: detail.to_string(),
-    });
+    };
+    persist_audit_event(&ev);
+    let mut ring = audit_ring().lock().unwrap();
+    if ring.len() >= AUDIT_CAPACITY {
+        ring.pop_front();
+    }
+    ring.push_back(ev);
+}
+
+/// `<data-dir>/audit.log`, set once in `serve` from the engine's state
+/// path. When unset (unit tests), persistence is skipped.
+static AUDIT_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn audit_file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Appends one audit event as a JSON line to `audit.log` (rotated to
+/// `audit.log.1` past ~1 MiB). Best-effort: persistence failures never
+/// affect request handling.
+fn persist_audit_event(ev: &AuditEvent) {
+    let Some(path) = AUDIT_PATH.get() else {
+        return;
+    };
+    let _guard = audit_file_lock().lock().unwrap();
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.len() > 1_048_576 {
+            let rotated = path.with_extension("log.1");
+            // Rename is atomic on Unix, but Windows refuses to replace an
+            // existing destination. Fall back to overwrite-copy + truncate
+            // so repeated rotations remain bounded on every platform.
+            if std::fs::rename(path, &rotated).is_err()
+                && std::fs::copy(path, &rotated).is_ok()
+            {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(path);
+            }
+        }
+    }
+    let mut o = Json::new_obj();
+    o.obj_set("tsMs", Json::Num(ev.ts_ms as f64));
+    o.obj_set("type", Json::str(&ev.kind));
+    o.obj_set("ip", Json::str(&ev.ip));
+    o.obj_set("detail", Json::str(&ev.detail));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{}", o.to_string_compact());
+    }
 }
 
 fn audit_count() -> usize {
@@ -239,6 +289,7 @@ fn build_capabilities(driver: &str) -> Json {
         ("securityAudit", true),
         ("capabilities", true),
         ("tokenAuth", token_required()),
+        ("tokenRotation", token_rotation_active()),
         ("rateLimiting", true),
         ("hostAllowlist", true),
         ("csrfGuard", true),
@@ -291,12 +342,112 @@ fn build_capabilities(driver: &str) -> Json {
     o
 }
 
+/// Prometheus text exposition (1.4) for `GET /metrics` scrapers. Counter
+/// values come straight from the process metrics atomics.
+fn prometheus_exposition(uptime_secs: f64, ws_subscribers: usize) -> String {
+    let count = METRICS_ROUTE_COUNT.load(Ordering::Relaxed);
+    let total_ns = METRICS_ROUTE_NS.load(Ordering::Relaxed);
+    let max_ns = METRICS_ROUTE_MAX_NS.load(Ordering::Relaxed);
+    let avg_secs = if count > 0 {
+        (total_ns / count.max(1)) as f64 / 1e9
+    } else {
+        0.0
+    };
+    let mut s = String::with_capacity(1024);
+    s.push_str("# HELP polyblue_requests_total Total HTTP requests handled by path class\n");
+    s.push_str("# TYPE polyblue_requests_total counter\n");
+    s.push_str(&format!("polyblue_requests_total {}\n", METRICS_REQUESTS.load(Ordering::Relaxed)));
+    s.push_str(&format!("polyblue_api_requests_total {}\n", METRICS_API.load(Ordering::Relaxed)));
+    s.push_str(&format!("polyblue_static_requests_total {}\n", METRICS_STATIC.load(Ordering::Relaxed)));
+    s.push_str("# HELP polyblue_response_bytes_total Total response bytes written\n");
+    s.push_str("# TYPE polyblue_response_bytes_total counter\n");
+    s.push_str(&format!("polyblue_response_bytes_total {}\n", METRICS_BYTES.load(Ordering::Relaxed)));
+    s.push_str("# HELP polyblue_errors_total HTTP error responses by class\n");
+    s.push_str("# TYPE polyblue_errors_total counter\n");
+    s.push_str(&format!("polyblue_errors_total{{code=\"4xx\"}} {}\n", METRICS_4XX.load(Ordering::Relaxed)));
+    s.push_str(&format!("polyblue_errors_total{{code=\"5xx\"}} {}\n", METRICS_5XX.load(Ordering::Relaxed)));
+    s.push_str("# HELP polyblue_auth_failures_total Rejected unauthenticated requests\n");
+    s.push_str("# TYPE polyblue_auth_failures_total counter\n");
+    s.push_str(&format!("polyblue_auth_failures_total {}\n", METRICS_AUTH_FAILURES.load(Ordering::Relaxed)));
+    s.push_str("# HELP polyblue_rate_limited_total Requests rejected by the per-IP limiter\n");
+    s.push_str("# TYPE polyblue_rate_limited_total counter\n");
+    s.push_str(&format!("polyblue_rate_limited_total {}\n", METRICS_RATE_LIMITED.load(Ordering::Relaxed)));
+    s.push_str("# HELP polyblue_uptime_seconds Daemon uptime in seconds\n");
+    s.push_str("# TYPE polyblue_uptime_seconds gauge\n");
+    s.push_str(&format!("polyblue_uptime_seconds {uptime_secs:.0}\n"));
+    s.push_str("# HELP polyblue_route_latency_seconds Routed-request handler latency\n");
+    s.push_str("# TYPE polyblue_route_latency_seconds gauge\n");
+    s.push_str(&format!("polyblue_route_latency_seconds{{quantile=\"avg\"}} {avg_secs:.6}\n"));
+    s.push_str(&format!("polyblue_route_latency_seconds{{quantile=\"max\"}} {:.6}\n", max_ns as f64 / 1e9));
+    s.push_str("# HELP polyblue_websocket_subscribers Live WebSocket subscribers\n");
+    s.push_str("# TYPE polyblue_websocket_subscribers gauge\n");
+    s.push_str(&format!("polyblue_websocket_subscribers {ws_subscribers}\n"));
+    s.push_str("# HELP polyblue_audit_events Retained security audit events\n");
+    s.push_str("# TYPE polyblue_audit_events gauge\n");
+    s.push_str(&format!("polyblue_audit_events {}\n", audit_count()));
+    s
+}
+
 fn expected_token() -> &'static str {
     API_TOKEN.get().map(|s| s.as_str()).unwrap_or("")
 }
 
 fn token_required() -> bool {
     !expected_token().is_empty()
+}
+
+/// Previous token accepted during rotation (`POLYBLUE_API_TOKEN_PREVIOUS`,
+/// set once in `serve`): while set, both tokens authenticate so clients
+/// can be rotated without downtime; unset it once every client moved.
+static PREVIOUS_API_TOKEN: OnceLock<String> = OnceLock::new();
+static LAST_PREV_TOKEN_AUDIT_MS: AtomicI64 = AtomicI64::new(0);
+
+fn previous_token() -> &'static str {
+    PREVIOUS_API_TOKEN.get().map(|s| s.as_str()).unwrap_or("")
+}
+
+fn token_rotation_active() -> bool {
+    !previous_token().is_empty()
+}
+
+/// 0 = rejected, 1 = current token (or auth disabled), 2 = previous
+/// token during rotation. Callers audit-log kind 2 (throttled).
+fn token_match_kind(provided: Option<&str>) -> u8 {
+    token_match_kind_in(provided, expected_token(), previous_token())
+}
+
+/// Pure rotation check (unit-testable without process statics).
+fn token_match_kind_in(provided: Option<&str>, primary: &str, previous: &str) -> u8 {
+    if primary.is_empty() {
+        return 1;
+    }
+    if token_ok(provided, primary) {
+        1
+    } else if !previous.is_empty() && token_ok(provided, previous) {
+        2
+    } else {
+        0
+    }
+}
+
+fn note_previous_token_use(ip: IpAddr) {
+    let now = now_ms();
+    let mut last = LAST_PREV_TOKEN_AUDIT_MS.load(Ordering::Relaxed);
+    loop {
+        if now - last < 60_000 {
+            return;
+        }
+        match LAST_PREV_TOKEN_AUDIT_MS.compare_exchange_weak(
+            last,
+            now,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(cur) => last = cur,
+        }
+    }
+    record_audit("auth_token_previous", ip, "previous token accepted during rotation");
 }
 
 /// Constant-time-ish token comparison (no early exit on mismatch).
@@ -467,6 +618,18 @@ pub fn serve(engine: Arc<Engine>, host: &str, port: i64) -> Result<(), String> {
             .filter(|s| !s.is_empty())
             .collect(),
     );
+    let _ = PREVIOUS_API_TOKEN.set(
+        std::env::var("POLYBLUE_API_TOKEN_PREVIOUS")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    );
+    if let Some(dir) = engine.state_path().parent() {
+        let _ = AUDIT_PATH.set(dir.join("audit.log"));
+    }
+    if token_rotation_active() {
+        println!("[polyblue] token rotation active: previous token (POLYBLUE_API_TOKEN_PREVIOUS) also accepted");
+    }
     if token_required() {
         println!("[polyblue] API token auth enabled (POLYBLUE_API_TOKEN)");
     }
@@ -529,6 +692,10 @@ struct CachedFile {
     gz: Option<Arc<[u8]>>,
     /// Strong ETag: quoted SHA-256 hex of `bytes`.
     etag: String,
+    /// Precomputed Content-Security-Policy for HTML entries (1.4 perf:
+    /// hashed once at cache insert instead of per request); empty for
+    /// non-HTML assets.
+    csp: String,
 }
 
 type StaticCache = Arc<Mutex<HashMap<PathBuf, Arc<CachedFile>>>>;
@@ -1006,7 +1173,7 @@ fn handle_connection(
         // Host allowlist (DNS-rebinding defense): API/WS traffic must
         // arrive on a loopback/private/.local host (or an explicitly
         // configured POLYBLUE_ALLOWED_HOSTS entry).
-        if (req.path.starts_with("/api") || req.path == "/ws") && !host_allowed(&host_hdr) {
+        if (req.path.starts_with("/api") || req.path == "/ws" || req.path == "/metrics") && !host_allowed(&host_hdr) {
             METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
             record_audit("host_blocked", req.remote.ip(), &format!("Host: {host_hdr}"));
             let resp = Response::error(403, "Host not allowed");
@@ -1016,7 +1183,14 @@ fn handle_connection(
 
         // CSRF guard for mutating API calls (see csrf_blocked).
         {
-            let token_valid = token_required() && token_ok(request_token(&req).as_deref(), expected_token());
+            let token_kind = token_match_kind(request_token(&req).as_deref());
+            if token_kind == 2 {
+                note_previous_token_use(req.remote.ip());
+            }
+            // Preserve 1.3 semantics: only a *presented* valid token
+            // (current or previous) satisfies the CSRF guard; open mode
+            // (no token configured) must not bypass it.
+            let token_valid = token_required() && token_kind != 0;
             if csrf_blocked(&req, allowed_origin.as_deref(), token_valid) {
                 METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
                 record_audit(
@@ -1032,7 +1206,7 @@ fn handle_connection(
 
         // Per-IP rate limiting + auth lockout for non-loopback API/WS
         // traffic (loopback stays exempt for local tooling/benchmarks).
-        if (req.path.starts_with("/api") || req.path == "/ws") && !is_loopback_remote(&req.remote) {
+        if (req.path.starts_with("/api") || req.path == "/ws" || req.path == "/metrics") && !is_loopback_remote(&req.remote) {
             let verdict = rate_limiter().lock().unwrap().check(req.remote.ip(), now_ms());
             if let Err(status) = verdict {
                 METRICS_RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
@@ -1057,7 +1231,11 @@ fn handle_connection(
         // Long-lived sockets get a dedicated thread so they never hold a
         // pool worker; the socket timeout is reset to blocking first.
         if is_ws_upgrade(&req) {
-            if token_required() && !token_ok(request_token(&req).as_deref(), expected_token()) {
+            let ws_kind = token_match_kind(request_token(&req).as_deref());
+            if ws_kind == 2 {
+                note_previous_token_use(req.remote.ip());
+            }
+            if token_required() && ws_kind == 0 {
                 METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
                 audit_auth_failure(&engine, &req.remote);
                 let resp = Response::error(401, "API token required or invalid");
@@ -1098,10 +1276,14 @@ fn handle_connection(
 
         // Optional API-token auth (POLYBLUE_API_TOKEN). Health stays open
         // for liveness probes; everything else under /api needs the token.
+        let rest_kind = token_match_kind(request_token(&req).as_deref());
+        if rest_kind == 2 {
+            note_previous_token_use(req.remote.ip());
+        }
         if token_required()
-            && req.path.starts_with("/api")
+            && (req.path.starts_with("/api") || req.path == "/metrics")
             && !(req.method == "GET" && req.path == "/api/health")
-            && !token_ok(request_token(&req).as_deref(), expected_token())
+            && rest_kind == 0
         {
             METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
             audit_auth_failure(&engine, &req.remote);
@@ -1360,6 +1542,9 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
         if lan_remote {
             recommendations.push("API/WS traffic only accepts loopback/private (or POLYBLUE_ALLOWED_HOSTS) Host names; public hostnames are rejected.".to_string());
         }
+        if token_rotation_active() {
+            recommendations.push("Token rotation is in progress: the previous token is still accepted. Unset POLYBLUE_API_TOKEN_PREVIOUS once every client has rotated.".to_string());
+        }
         let mut o = Json::new_obj();
         o.obj_set("ok", Json::Bool(true));
         o.obj_set("driver", Json::str(driver));
@@ -1395,6 +1580,7 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
             ),
         );
         o.obj_set("auditEvents", Json::Num(audit_count() as f64));
+        o.obj_set("tokenRotationActive", Json::Bool(token_rotation_active()));
         o.obj_set(
             "recommendations",
             Json::Arr(recommendations.iter().map(|r| Json::str(r)).collect()),
@@ -1414,6 +1600,20 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
             .map(|h| h.0)
             .unwrap_or_default();
         return Response::json(200, &build_capabilities(&driver));
+    }
+    if req.path == "/metrics" && method == "GET" {
+        let uptime = engine
+            .health_fast()
+            .map(|h| h.3 as f64)
+            .unwrap_or(0.0);
+        let text = prometheus_exposition(uptime, engine.subscriber_count());
+        return Response {
+            status: 200,
+            body: Body::Bytes(text.into_bytes()),
+            content_type: Some("text/plain; version=0.0.4; charset=utf-8"),
+            extra_headers: Vec::new(),
+            force_close: false,
+        };
     }
     if segments == ["api", "state"] && (method == "GET" || method == "HEAD") {
         return match engine.snapshot_string() {
@@ -1926,7 +2126,7 @@ fn accepts_gzip(req: &Request) -> bool {
 /// or when the output would not shrink). Runs at most once per cached file.
 fn gzip_bytes(raw: &[u8]) -> Option<Arc<[u8]>> {
     let mut child = Command::new("gzip")
-        .args(["-c", "-6"])
+        .args(["-c", "-9"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1967,6 +2167,7 @@ fn gzip_and_cache(path: &Path, entry: &Arc<CachedFile>, cache: &StaticCache) -> 
                     bytes: Arc::clone(&entry.bytes),
                     gz: Some(Arc::clone(&gz)),
                     etag: entry.etag.clone(),
+                    csp: entry.csp.clone(),
                 }),
             );
         }
@@ -2020,12 +2221,18 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
                 let raw = std::fs::read(path).ok()?;
                 let arc: Arc<[u8]> = Arc::from(raw);
                 let etag = format!("\"{}\"", sha256_hex(&arc));
+                let csp = if mime.starts_with("text/html") {
+                    content_security_policy(&arc)
+                } else {
+                    String::new()
+                };
                 let fresh = Arc::new(CachedFile {
                     mtime_secs,
                     len: file_len,
                     bytes: Arc::clone(&arc),
                     gz: None,
                     etag,
+                    csp,
                 });
                 if file_len <= 8 * 1024 * 1024 {
                     let mut map = cache.lock().unwrap();
@@ -2043,7 +2250,7 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
     if mime.starts_with("text/html") {
         extra.push((
             "Content-Security-Policy".to_string(),
-            content_security_policy(&entry.bytes),
+            entry.csp.clone(),
         ));
     }
 
@@ -2683,5 +2890,34 @@ mod tests {
         let a = next_request_id();
         let b = next_request_id();
         assert!(b > a);
+    }
+
+    #[test]
+    fn token_rotation_match_kinds() {
+        // Auth disabled (no primary): everything passes as current.
+        assert_eq!(token_match_kind_in(None, "", ""), 1);
+        assert_eq!(token_match_kind_in(Some("anything"), "", "old"), 1);
+        // Primary matches -> 1; previous matches -> 2; otherwise -> 0.
+        assert_eq!(token_match_kind_in(Some("new"), "new", "old"), 1);
+        assert_eq!(token_match_kind_in(Some("old"), "new", "old"), 2);
+        assert_eq!(token_match_kind_in(Some("nope"), "new", "old"), 0);
+        assert_eq!(token_match_kind_in(None, "new", "old"), 0);
+        // No previous configured: only the primary authenticates.
+        assert_eq!(token_match_kind_in(Some("old"), "new", ""), 0);
+        // Bearer-style values reach us already stripped by request_token;
+        // token_ok does exact comparison (no prefix acceptance).
+        assert_eq!(token_match_kind_in(Some("newx"), "new", "old"), 0);
+    }
+
+    #[test]
+    fn prometheus_exposition_shape() {
+        let text = prometheus_exposition(12.0, 3);
+        assert!(text.starts_with("# HELP polyblue_requests_total"));
+        assert!(text.contains("polyblue_api_requests_total"));
+        assert!(text.contains("polyblue_uptime_seconds 12"));
+        assert!(text.contains("polyblue_websocket_subscribers 3"));
+        assert!(text.contains("polyblue_route_latency_seconds{quantile=\"avg\"}"));
+        assert!(text.contains("polyblue_audit_events"));
+        assert!(text.contains("polyblue_auth_failures_total"));
     }
 }

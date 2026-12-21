@@ -142,12 +142,14 @@ function loadAppUrl() {
 function createWindow() {
   const iconPath = path.join(__dirname, 'assets', 'icon.png');
   mainWindow = new BrowserWindow({
-    width: 1380,
-    height: 900,
-    minWidth: 980,
-    minHeight: 660,
+    width: 1440,
+    height: 960,
+    minWidth: 1024,
+    minHeight: 680,
     show: false,
     backgroundColor: '#080a0f',
+    // Windows 11 acrylic backdrop behind the app surface (ignored elsewhere).
+    backgroundMaterial: process.platform === 'win32' ? 'acrylic' : undefined,
     title: 'PolyBlue Studio',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     autoHideMenuBar: true,
@@ -155,11 +157,28 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      // Keep telemetry animations smooth even when the window is unfocused.
+      backgroundThrottling: false
     }
   });
 
-  mainWindow.once('ready-to-show', () => mainWindow?.show());
+  // Gentle fade-in on first show — flagship apps never pop in abruptly.
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.setOpacity(0);
+    mainWindow.show();
+    let opacity = 0;
+    const fade = setInterval(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        clearInterval(fade);
+        return;
+      }
+      opacity = Math.min(1, opacity + 0.12);
+      mainWindow.setOpacity(opacity);
+      if (opacity >= 1) clearInterval(fade);
+    }, 16);
+  });
 
   // Keep navigation inside the app; send everything else to the system browser.
   mainWindow.webContents.on('will-navigate', (event, url) => {
@@ -307,6 +326,9 @@ if (!gotLock) {
   app.on('second-instance', showWindow);
 
   app.whenReady().then(async () => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('com.gost.polyblue');
+    }
     createAppMenu();
 
     // Reuse an already-running daemon (e.g. `npm run dev`) instead of

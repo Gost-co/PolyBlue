@@ -65,6 +65,7 @@
   </div>
 
   <div class="topbar-actions">
+    <button id="btnPalette" class="btn btn-ghost" title="Open command palette (Ctrl/Cmd+K)">⌘ Commands <span class="kbd-chip">Ctrl K</span></button>
     <button id="btnPower" class="btn btn-ghost" title="Toggle adapter power">⏻ Power</button>
     <button id="btnScan" class="btn btn-primary" title="Scan for devices (8s)">◎ Scan</button>
   </div>
@@ -91,7 +92,7 @@
     <input type="range" id="setMasterVol" min="0" max="100" step="1" />
     <label class="row"><span>Linked volume</span><input type="checkbox" id="setLinkedVol" class="switch" /></label>
     <button id="btnAlign" class="btn btn-emerald btn-block">⌖ Auto-Align All Outputs</button>
-    <button id="btnOptimize" class="btn btn-ghost btn-block">✦ Optimize Sync (calibrate + safety + align)</button>
+    <button id="btnOptimize" class="btn btn-ghost btn-block" title="Calibrate stale devices, tune the safety buffer, and align all outputs">✦ Optimize Sync</button>
     <canvas id="syncSpark" width="264" height="44" aria-label="Phase error history"></canvas>
     <canvas id="confSpark" width="264" height="44" aria-label="Sync confidence history"></canvas>
     <p class="hint" id="driftReadout"></p>

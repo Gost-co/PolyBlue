@@ -2531,6 +2531,11 @@ impl Engine {
         self.log(level, message);
     }
 
+    /// Path of the persisted state file (parent dir hosts audit.log).
+    pub fn state_path(&self) -> PathBuf {
+        self.store.file_path().to_path_buf()
+    }
+
     pub fn subscriber_count(&self) -> usize {
         self.subscribers.lock().unwrap().len()
     }
