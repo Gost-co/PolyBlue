@@ -661,6 +661,17 @@ impl KalmanDriftEstimator {
 
         (round2(self.offset_ms), round2(self.skew_ppm))
     }
+
+    /// Current filtered clock skew (ppm) — authoritative drift rate used
+    /// by the drift report / prediction features (1.3).
+    pub fn skew_ppm(&self) -> f64 {
+        self.skew_ppm
+    }
+
+    /// Current filtered phase offset estimate (ms).
+    pub fn offset_ms(&self) -> f64 {
+        self.offset_ms
+    }
 }
 
 /// Estimates shared Bluetooth piconet RF airtime utilization across all active

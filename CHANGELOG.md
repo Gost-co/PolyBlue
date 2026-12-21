@@ -4,6 +4,17 @@ All notable changes to PolyBlue are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- Added **predictive drift intelligence** to the Rust daemon: a per-device drift report (`GET /api/sync/drift`, CLI `polyblue drift`, 3D UI drift readout + inspector rows) exposing Kalman skew (ppm), skew vs the group reference clock, drift already compensated, and a 10-minute drift prediction per output; sync analysis gained `referenceSkewPpm`, `worstPredictedDriftMs`, and `predictedTargetLatencyMs` (master target + 10-minute worst-case drift headroom).
+- Added **calibration freshness tracking**: every measured latency now carries a `measuredAtMs` timestamp (persisted), sync analysis reports `calibrated` / `calibrationAgeSec` / `calibrationStale` per device (stale after 30 minutes; legacy pre-1.3 calibrations count as stale until refreshed once), and the sync optimizer now recalibrates stale devices in addition to never-calibrated ones — still idempotent for fresh calibrations.
+- Made the **auto safety-buffer governor predictive**: a rising stress trend over recent stability samples counts as a stressed tick before the 3.0 threshold trips (stress > 2.0 and trending up), so the buffer starts growing ahead of audible drift. Existing threshold/decay behaviour is unchanged.
+- Added a **security audit trail** to the Rust daemon: every rejected authentication, Host/CSRF block, rate-limit/lockout rejection, and LAN-gate reject is recorded in a bounded 256-event ring buffer exposed read-only at `GET /api/audit?limit=` (CLI `polyblue audit`), with the retained count surfaced as `auditEvents` in `/api/security`.
+- Added **capabilities discovery** (`GET /api/capabilities`, CLI `polyblue info`): daemon version, active driver, feature flags (including whether token auth is on), enforced limits, and the endpoint inventory — so UIs and scripts can adapt without probing.
+- Added **`X-Request-Id: pb-<n>`** response headers (monotonic per-process sequence) to every Rust-daemon response for traceable debugging.
+- Added a **Ctrl/Cmd+K command palette** to the PolyBlue 3D UI: fuzzy-filtered actions for align/optimize/scan, favorites connect, disconnect-all-audio, scene launches, all sync/settings toggles (with live ON/OFF state), camera views, security posture, and drift refresh — keyboard navigable (↑↓/Enter/Esc) and clickable. The 3D UI also gained a **sync-confidence sparkline**, a live **clock-drift readout** under the sparklines, per-device drift/prediction/calibration-age inspector rows, and a **PWA manifest** with theme color.
+
 ### Fixed
 - Vendored the missing `three.core.js` sibling required by Three.js 0.188's `three.module.js` (and added it to the `ui3d` `vendor` refresh script): the PolyBlue 3D UI previously hung forever on its “Establishing Piconet Uplink…” splash because the SPA fallback served HTML for the missing module. The 3D UI now boots fully.
 - Fixed a React hooks-order crash in the Studio UI (`App.tsx`): `updateDevice` was called after the loading-screen early return, so the app crashed with “Rendered more hooks than during the previous render” as soon as the first snapshot arrived. The callback now sits above the early return.

@@ -40,6 +40,9 @@ export class UIPanels {
     this.inspDeviceId = null;
     this.deleteArm = null;
     this.sparkHistory = [];
+    this.confHistory = [];
+    this.driftById = {};
+    this.lastDriftFetch = 0;
     this.lastSparkTime = null;
     this.searchQuery = "";
     this.cfgResetArm = false;
@@ -51,6 +54,7 @@ export class UIPanels {
     this.bindLabSettings();
     this.bindAddDevice();
     this.bindChrome();
+    this.bindPalette();
 
     client.on((kind, payload) => {
       if (kind === "log") this.renderLog(payload);
@@ -268,21 +272,7 @@ export class UIPanels {
 
     const tokenInput = $("setApiToken");
     if (tokenInput) tokenInput.value = getApiToken();
-    $("btnSecurity")?.addEventListener("click", async () => {
-      const r = await this.act(this.client.securityPosture());
-      const el = $("securityPosture");
-      if (r && el) {
-        const parts = [
-          `Token auth ${r.tokenAuthEnabled ? "ON" : "OFF"}`,
-          `LAN remote ${r.lanRemoteEnabled ? "ON" : "OFF"}`,
-          `Auth failures ${fmtInt(r.authFailures)}`,
-          `Rate-limited ${fmtInt(r.rateLimitedRequests)}`,
-          `Blocked IPs ${fmtInt(r.blockedIps)}`,
-          ...(r.recommendations || []),
-        ];
-        el.textContent = parts.join(" · ");
-      }
-    });
+    $("btnSecurity")?.addEventListener("click", () => this.showSecurityPosture());
     $("btnSaveToken")?.addEventListener("click", () => {
       setApiToken(tokenInput?.value.trim() || "");
       this.toast("API token saved — reloading…", "ok");
@@ -565,6 +555,64 @@ export class UIPanels {
       i === 0 ? ctx.moveTo(x, yOf(p)) : ctx.lineTo(x, yOf(p));
     });
     ctx.stroke();
+
+    // Confidence trend (1.3) — fixed 0–100 scale, dashed grade-B line.
+    const conf = state.sync?.syncConfidence;
+    if (typeof conf === "number" && isFinite(conf)) {
+      this.confHistory.push(conf);
+      if (this.confHistory.length > 90) this.confHistory.shift();
+      const cc = $("confSpark");
+      if (cc) {
+        const cctx = cc.getContext("2d");
+        const CW = cc.width, CH = cc.height;
+        cctx.clearRect(0, 0, CW, CH);
+        const cy = (p) => CH - (p / 100) * (CH - 8) - 4;
+        cctx.strokeStyle = "rgba(251,191,36,0.35)";
+        cctx.setLineDash([3, 3]);
+        cctx.beginPath();
+        cctx.moveTo(0, cy(70));
+        cctx.lineTo(CW, cy(70));
+        cctx.stroke();
+        cctx.setLineDash([]);
+        const last = this.confHistory[this.confHistory.length - 1];
+        cctx.strokeStyle = last >= 85 ? "#34d399" : last >= 70 ? "#38bdf8" : last >= 50 ? "#fbbf24" : "#fb7185";
+        cctx.lineWidth = 1.6;
+        cctx.beginPath();
+        this.confHistory.forEach((p, i) => {
+          const x = CW - (this.confHistory.length - 1 - i) * (CW / 89);
+          i === 0 ? cctx.moveTo(x, cy(p)) : cctx.lineTo(x, cy(p));
+        });
+        cctx.stroke();
+      }
+    }
+
+    this.refreshDrift();
+  }
+
+  // Drives the drift readout under the sparklines + inspector drift rows.
+  // Throttled to one fetch per 5 s (snapshots arrive far more often).
+  async refreshDrift(force = false) {
+    const now = Date.now();
+    if (!force && now - this.lastDriftFetch < 5000) return;
+    this.lastDriftFetch = now;
+    let report;
+    try {
+      report = await this.client.drift();
+    } catch {
+      return;
+    }
+    if (!report) return;
+    this.driftById = {};
+    for (const d of report.devices || []) this.driftById[d.id] = d;
+    const el = $("driftReadout");
+    if (el) {
+      const list = (report.devices || []).slice(0, 3)
+        .map((d) => `${d.name || d.id} ${fmt1(d.skewVsRefPpm)} ppm`)
+        .join(" · ");
+      el.textContent = list
+        ? `Clock drift: ${list} — worst 10-min prediction ${fmt1(report.worstPredictedDriftMs)} ms`
+        : "";
+    }
   }
 
   renderScenes(state) {
@@ -639,6 +687,157 @@ export class UIPanels {
       </div>`;
     }).join("");
     box.scrollTop = prevScroll;
+  }
+
+  // ---------- security posture ----------
+  async showSecurityPosture() {
+    const r = await this.act(this.client.securityPosture());
+    const el = $("securityPosture");
+    if (r && el) {
+      const parts = [
+        `Token auth ${r.tokenAuthEnabled ? "ON" : "OFF"}`,
+        `LAN remote ${r.lanRemoteEnabled ? "ON" : "OFF"}`,
+        `Auth failures ${fmtInt(r.authFailures)}`,
+        `Rate-limited ${fmtInt(r.rateLimitedRequests)}`,
+        `Blocked IPs ${fmtInt(r.blockedIps)}`,
+        `Audit events ${fmtInt(r.auditEvents)}`,
+        ...(r.recommendations || []),
+      ];
+      el.textContent = parts.join(" · ");
+    }
+  }
+
+  // ---------- command palette (Ctrl/Cmd+K) ----------
+  paletteActions() {
+    const s = this.client.state || {};
+    const sync = s.sync || {};
+    const settings = s.settings || {};
+    const adapter = s.adapter || {};
+    const devices = s.devices || [];
+    const isAudio = (d) => d.audio?.supportsAudio;
+    const favs = devices.filter((d) => d.favorite && !d.connected && isAudio(d)).map((d) => d.id);
+    const connectedAudio = devices.filter((d) => d.connected && isAudio(d)).map((d) => d.id);
+    const tgl = (label, on, run) => ({ label: `${label} — ${on ? "ON" : "OFF"}`, run });
+    const acts = [
+      { label: "Auto-Align All Outputs", hint: "phase-lock to 0.0 ms", run: () => this.act(this.client.autoAlign(), (r) => `Aligned — target ${fmt1(r.masterTargetLatencyMs)} ms, Δ ${fmt1(r.maxPhaseErrorMs)} ms`) },
+      { label: "Optimize Sync", hint: "calibrate + safety + align", run: () => this.act(this.client.optimizeSync(), (r) => `Optimized (${(r.actions || []).join(" · ") || "already optimal"})`) },
+      adapter.discovering
+        ? { label: "Stop Scan", run: () => this.act(this.client.stopScan()) }
+        : { label: "Start Scan (8s)", run: () => this.act(this.client.startScan(8000)) },
+      { label: `Connect Favorites (${favs.length})`, run: () => (favs.length ? this.act(this.client.connectMany(favs)) : this.toast("No disconnected favorite audio devices", "error")) },
+      { label: `Disconnect All Audio (${connectedAudio.length})`, run: () => (connectedAudio.length ? this.act(this.client.disconnectMany(connectedAudio)) : this.toast("No audio devices connected", "error")) },
+    ];
+    for (const g of s.groups || []) {
+      acts.push({ label: `Launch Scene: ${g.name || g.id}`, hint: `${(g.deviceIds || []).length} devices`, run: () => this.act(this.client.activateGroup(g.id, false)) });
+      acts.push({ label: `Launch Scene (Exclusive): ${g.name || g.id}`, run: () => this.act(this.client.activateGroup(g.id, true)) });
+    }
+    acts.push(
+      tgl("Sync Engine", sync.enabled, () => this.act(this.client.patchSync({ enabled: !sync.enabled }))),
+      tgl("Auto-Align on Connect", sync.autoAlign, () => this.act(this.client.patchSync({ autoAlign: !sync.autoAlign }))),
+      tgl("Kalman Drift Correction", sync.driftCorrection, () => this.act(this.client.patchSync({ driftCorrection: !sync.driftCorrection }))),
+      tgl("Linked Volume", sync.linkedVolume, () => this.act(this.client.patchSync({ linkedVolume: !sync.linkedVolume }))),
+      tgl("Auto-Calibrate on Connect", settings.autoCalibrateOnConnect, () => this.act(this.client.patchSettings({ autoCalibrateOnConnect: !settings.autoCalibrateOnConnect }))),
+      tgl("Auto Safety Governor", settings.autoSafetyBuffer, () => this.act(this.client.patchSettings({ autoSafetyBuffer: !settings.autoSafetyBuffer }))),
+      tgl("LAN Companion Remote", settings.lanRemoteEnabled, () => this.act(this.client.patchSettings({ lanRemoteEnabled: !settings.lanRemoteEnabled }))),
+      { label: "Camera: Orbit View", run: () => this.scene?.flyView("orbit") },
+      { label: "Camera: Top View", run: () => this.scene?.flyView("top") },
+      { label: "Camera: Core View", run: () => this.scene?.flyView("core") },
+      { label: "Camera: Reset View", run: () => this.scene?.flyView("reset") },
+      { label: "Show Security Posture", hint: "token, LAN, audit, recommendations", run: () => this.showSecurityPosture() },
+      { label: "Refresh Drift Report", hint: "per-device skew + 10-min prediction", run: () => this.refreshDrift(true) },
+    );
+    return acts;
+  }
+
+  bindPalette() {
+    this.paletteOpen = false;
+    this.paletteItems = [];
+    this.paletteIndex = 0;
+    const root = $("palette");
+    const input = $("paletteInput");
+    const list = $("paletteList");
+    if (!root || !input || !list) return;
+    this.paletteEls = { root, input, list };
+
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (this.paletteOpen) this.closePalette();
+        else this.openPalette();
+        return;
+      }
+      if (!this.paletteOpen) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        this.closePalette();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        this.movePalette(1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        this.movePalette(-1);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        this.runPalette(this.paletteIndex);
+      }
+    });
+    input.addEventListener("input", () => {
+      this.paletteIndex = 0;
+      this.renderPaletteList();
+    });
+    list.addEventListener("click", (e) => {
+      const el = e.target.closest("[data-pal-index]");
+      if (el) this.runPalette(parseInt(el.dataset.palIndex, 10));
+    });
+    root.addEventListener("click", (e) => {
+      if (e.target === root) this.closePalette();
+    });
+  }
+
+  openPalette() {
+    this.paletteOpen = true;
+    this.paletteIndex = 0;
+    const { root, input } = this.paletteEls;
+    root.hidden = false;
+    input.value = "";
+    this.renderPaletteList();
+    input.focus();
+  }
+
+  closePalette() {
+    this.paletteOpen = false;
+    if (this.paletteEls) this.paletteEls.root.hidden = true;
+  }
+
+  filteredPalette() {
+    const q = (this.paletteEls?.input.value || "").trim().toLowerCase();
+    const all = this.paletteActions();
+    if (!q) return all;
+    return all.filter((a) => a.label.toLowerCase().includes(q) || (a.hint || "").toLowerCase().includes(q));
+  }
+
+  renderPaletteList() {
+    const { list } = this.paletteEls;
+    this.paletteItems = this.filteredPalette();
+    if (this.paletteIndex >= this.paletteItems.length) {
+      this.paletteIndex = Math.max(0, this.paletteItems.length - 1);
+    }
+    list.innerHTML = this.paletteItems.length
+      ? this.paletteItems.map((a, i) => `<div class="pal-item ${i === this.paletteIndex ? "active" : ""}" data-pal-index="${i}"><span>${esc(a.label)}</span>${a.hint ? `<small>${esc(a.hint)}</small>` : ""}</div>`).join("")
+      : `<div class="pal-item pal-empty">No matching commands</div>`;
+  }
+
+  movePalette(delta) {
+    const n = this.paletteItems.length;
+    if (!n) return;
+    this.paletteIndex = (this.paletteIndex + delta + n) % n;
+    this.renderPaletteList();
+  }
+
+  runPalette(index) {
+    const item = this.paletteItems[index];
+    this.closePalette();
+    if (item) item.run();
   }
 
   // ---------- inspector ----------
@@ -874,6 +1073,14 @@ export class UIPanels {
         ["Applied delay", dev.connected ? `+${fmt1(audio.appliedDelayMs)} ms` : "—"],
         ["Phase Δ", dev.connected ? `${fmt1(audio.phaseDeltaMs)} ms` : "—"],
         ["Clock drift", dev.connected ? `${fmt1(audio.clockDriftPpm)} ppm` : "—"],
+        ...(this.driftById[dev.id] ? [
+          ["Drift vs ref", `${fmt1(this.driftById[dev.id].skewVsRefPpm)} ppm`],
+          ["Predicted (10m)", `${fmt1(this.driftById[dev.id].predictedDrift10mMs)} ms`],
+          ["Compensated", `${fmt1(this.driftById[dev.id].compensatedMs)} ms`],
+        ] : []),
+        ...(audio.measuredLatencyMs != null && this.driftById[dev.id]?.calibrationAgeSec != null ? [
+          ["Calibration age", `${fmtInt(this.driftById[dev.id].calibrationAgeSec)}s${this.driftById[dev.id].calibrationStale ? " (stale)" : ""}`],
+        ] : []),
         ["Intrinsic", `${fmt1(audio.intrinsicLatencyMs)} ms`],
         ...(audio.measuredLatencyMs != null ? [["Measured", `${fmt1(audio.measuredLatencyMs)} ms`]] : []),
       ] : []),

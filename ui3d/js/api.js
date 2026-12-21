@@ -168,6 +168,9 @@ export class PolyBlueClient {
   syncStability() { return this.request("GET", "/api/sync/stability"); }
   metrics() { return this.request("GET", "/api/metrics"); }
   securityPosture() { return this.request("GET", "/api/security"); }
+  drift() { return this.request("GET", "/api/sync/drift"); }
+  audit(limit = 25) { return this.request("GET", `/api/audit?limit=${limit}`); }
+  capabilities() { return this.request("GET", "/api/capabilities"); }
   createGroup(input) { return this.request("POST", "/api/groups", input); }
   activateGroup(id, exclusive) {
     return this.request("POST", `/api/groups/${encodeURIComponent(id)}/activate`, { exclusive });
