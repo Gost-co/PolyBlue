@@ -89,6 +89,7 @@
     <input type="range" id="setMasterVol" min="0" max="100" step="1" />
     <label class="row"><span>Linked volume</span><input type="checkbox" id="setLinkedVol" class="switch" /></label>
     <button id="btnAlign" class="btn btn-emerald btn-block">⌖ Auto-Align All Outputs</button>
+    <button id="btnOptimize" class="btn btn-ghost btn-block">✦ Optimize Sync (calibrate + safety + align)</button>
     <canvas id="syncSpark" width="264" height="44" aria-label="Phase error history"></canvas>
     <p class="hint" id="syncAnalysis"></p>
     <p class="hint" id="syncHint">Every active output is delayed to the slowest intrinsic latency + safety buffer, so all streams land on the same sample.</p>

@@ -128,6 +128,16 @@ export class UIPanels {
       const s = await this.act(this.client.autoAlign(), (r) => `Aligned — target ${fmt1(r.masterTargetLatencyMs)} ms, Δ ${fmt1(r.maxPhaseErrorMs)} ms`);
       if (s) this.toast("All outputs phase-locked to 0.0 ms", "ok");
     });
+    $("btnOptimize").addEventListener("click", async () => {
+      await this.act(this.client.optimizeSync(), (r) => {
+        const actions = r.actions || [];
+        const after = r.analysisAfter || {};
+        if (!actions.length) {
+          return `Already optimal — target ${fmt1(after.masterTargetLatencyMs)} ms, Δ ${fmt1(after.maxPhaseErrorMs)} ms`;
+        }
+        return `Optimized (${actions.join(" · ")}) — target ${fmt1(after.masterTargetLatencyMs)} ms, Δ ${fmt1(after.maxPhaseErrorMs)} ms`;
+      });
+    });
   }
 
   // ---------- scenes ----------

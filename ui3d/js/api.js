@@ -147,6 +147,9 @@ export class PolyBlueClient {
   patchDevice(id, patch) { return this.request("PATCH", `/api/devices/${encodeURIComponent(id)}`, patch); }
   patchSync(patch) { return this.request("PATCH", "/api/sync", patch); }
   autoAlign() { return this.request("POST", "/api/sync/auto-align", {}); }
+  syncAnalysis() { return this.request("GET", "/api/sync/analysis"); }
+  optimizeSync() { return this.request("POST", "/api/sync/optimize", {}); }
+  metrics() { return this.request("GET", "/api/metrics"); }
   createGroup(input) { return this.request("POST", "/api/groups", input); }
   activateGroup(id, exclusive) {
     return this.request("POST", `/api/groups/${encodeURIComponent(id)}/activate`, { exclusive });

@@ -15,7 +15,7 @@
 <br />
 
 [![CI](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml/badge.svg)](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-1.1.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.2.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-06B6D4.svg?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-10B981.svg?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3B82F6.svg?style=flat-square&logo=typescript&logoColor=white)](tsconfig.base.json)
@@ -348,7 +348,7 @@ POLYBLUE_UI_DIR=$PWD/ui3d ./rust/target/release/polyblue
 
 Three.js is vendored under `ui3d/vendor/` (`npm run vendor` inside `ui3d/` refreshes it after `npm install`).
 
-The 3D UI also includes an **RF Lab** card (simulated interference 0–100% on the virtual driver; sustained packet loss makes the engine automatically cap and later restore codec quality tiers), an **Engine Settings** card (driver mode hot-swap, LAN remote, auto-reconnect, stagger/watchdog cadences, and config export/import/reset), device search filtering, a phase-error sparkline, manual device creation, and per-device latency calibration from the inspector. Calibration is also available over the API: `POST /api/devices/:id/calibrate` stores a measured `audio.measuredLatencyMs` that overrides the nominal codec latency in sync planning until the codec changes; `POST /api/lab/interference {"level": 0.0–1.0}` drives the lab, and `POST /api/devices {"name": "…", "category": "speaker"}` creates a new virtual audio device.
+The 3D UI also includes an **RF Lab** card (simulated interference 0–100% on the virtual driver; sustained packet loss makes the engine automatically cap and later restore codec quality tiers), an **Engine Settings** card (driver mode hot-swap, LAN remote, auto-reconnect, stagger/watchdog cadences, and config export/import/reset), device search filtering, a phase-error sparkline, manual device creation, and per-device latency calibration from the inspector. Calibration is also available over the API: `POST /api/devices/:id/calibrate` stores a measured `audio.measuredLatencyMs` that overrides the nominal codec latency in sync planning until the codec changes; `POST /api/lab/interference {"level": 0.0–1.0}` drives the lab, and `POST /api/devices {"name": "…", "category": "speaker"}` creates a new virtual audio device. Version 1.2 adds a one-click **sync optimizer** (`POST /api/sync/optimize`, also the 3D UI's “Optimize Sync” button and `polyblue sync optimize` in the Rust CLI) that calibrates uncalibrated outputs, adopts the suggested safety buffer while drifting, and re-aligns the group; `GET /api/sync/analysis` reports the bottleneck device, its leave-one-out target and per-link A–D grades; and `GET /api/metrics` exposes daemon request counters. Static assets ≥4 KiB are served with a cached gzip variant when the client accepts it (the 675 KB Three.js bundle drops to ~135 KB on the wire).
 
 ---
 
@@ -508,6 +508,9 @@ npm run cli -- doctor
 | `POST` | `/api/devices/:id/pair` | Pair and trust a Bluetooth device |
 | `DELETE` | `/api/devices/:id` | Unpair / forget a device and remove saved preferences |
 | `POST` | `/api/sync/auto-align` | Reset manual trims, clear drift accumulators, and phase-lock all outputs to `0.0 ms` |
+| `GET` | `/api/sync/analysis` | Bottleneck device, leave-one-out target, per-device latency shares and link grades (Rust daemon) |
+| `POST` | `/api/sync/optimize` | Self-tune: calibrate uncalibrated outputs, adopt suggested safety buffer, re-align (Rust daemon) |
+| `GET` | `/api/metrics` | Daemon request counters, response bytes, error counts, WS subscribers, uptime (Rust daemon) |
 | `PATCH` | `/api/sync` | Toggle sync lock, Kalman drift correction, jitter buffer, and linked master volume |
 | `POST` | `/api/groups` | Create a multi-device Scene |
 | `POST` | `/api/groups/:id/activate` | Launch all devices in a Scene (`{ "exclusive": true }`) |

@@ -158,20 +158,37 @@ impl Json {
 
 fn escape_into(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    // Fast path: copy whole runs of unescaped bytes in one push_str instead
+    // of per-char pushes (snapshot serialization is string-dominated).
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped: Option<&str> = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            _ => None,
+        };
+        if let Some(e) = escaped {
+            if start < i {
+                out.push_str(&s[start..i]);
             }
-            c => out.push(c),
+            out.push_str(e);
+            start = i + 1;
+        } else if b < 0x20 {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            let _ = write!(out, "\\u{:04x}", b as u32);
+            start = i + 1;
         }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }

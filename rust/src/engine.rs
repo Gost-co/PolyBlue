@@ -1862,11 +1862,30 @@ impl Engine {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
 
-        let mut rows: Vec<(String, String, String, f64)> = Vec::new();
+        // (id, name, codec, baseMs, linkScore, linkGrade, rssi, jitterMs, packetLossPct)
+        let mut rows: Vec<(String, String, String, f64, f64, String, f64, f64, f64)> = Vec::new();
         for d in devices
             .iter()
             .filter(|d| d.dev_connected() && d.audio_supports_audio())
         {
+            let rssi = d.get("rssi").and_then(|v| v.as_f64()).unwrap_or(-70.0);
+            let jitter = d.get("jitterMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let loss = d.get("packetLossPct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let score = round2(clamp(
+                62.0 + (rssi + 70.0) * 0.9 - jitter * 1.8 - loss * 6.0,
+                0.0,
+                100.0,
+            ));
+            let grade = if score >= 85.0 {
+                "A"
+            } else if score >= 70.0 {
+                "B"
+            } else if score >= 50.0 {
+                "C"
+            } else {
+                "D"
+            }
+            .to_string();
             rows.push((
                 d.dev_id(),
                 d.get("name")
@@ -1879,13 +1898,18 @@ impl Engine {
                     .unwrap_or("")
                     .to_string(),
                 base_latency_ms(d),
+                score,
+                grade,
+                rssi,
+                jitter,
+                loss,
             ));
         }
         rows.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
         let bottleneck = rows.first().cloned();
 
         let without_ms = match &bottleneck {
-            Some((bid, _, _, _)) => {
+            Some((bid, _, _, _, _, _, _, _, _)) => {
                 let rest: Vec<Json> = devices
                     .iter()
                     .filter(|d| d.dev_id() != *bid)
@@ -1902,7 +1926,7 @@ impl Engine {
         let suggested_safety = if max_error <= 1.0 {
             safety
         } else {
-            clamp(safety + max_error.ceil(), 0.0, 100.0)
+            clamp(safety + max_error.ceil(), 0.0, 80.0)
         };
 
         let mut out = Json::new_obj();
@@ -1912,12 +1936,14 @@ impl Engine {
         out.obj_set("suggestedSafetyMs", Json::Num(round2(suggested_safety)));
         out.obj_set("maxPhaseErrorMs", Json::Num(max_error));
         match &bottleneck {
-            Some((bid, bname, bcodec, bbase)) => {
+            Some((bid, bname, bcodec, bbase, bscore, bgrade, _, _, _)) => {
                 let mut b = Json::new_obj();
                 b.obj_set("id", Json::str(bid));
                 b.obj_set("name", Json::str(bname));
                 b.obj_set("codec", Json::str(bcodec));
                 b.obj_set("baseLatencyMs", Json::Num(round2(*bbase)));
+                b.obj_set("linkScore", Json::Num(*bscore));
+                b.obj_set("linkGrade", Json::str(bgrade));
                 out.obj_set("bottleneck", b);
             }
             None => out.obj_set("bottleneck", Json::Null),
@@ -1925,7 +1951,7 @@ impl Engine {
         out.obj_set("targetWithoutBottleneckMs", Json::Num(round2(without_ms)));
         let per: Vec<Json> = rows
             .iter()
-            .map(|(id, name, codec, base)| {
+            .map(|(id, name, codec, base, score, grade, rssi, jitter, loss)| {
                 let mut o = Json::new_obj();
                 o.obj_set("id", Json::str(id));
                 o.obj_set("name", Json::str(name));
@@ -1939,11 +1965,139 @@ impl Engine {
                         0.0
                     }),
                 );
+                o.obj_set("linkScore", Json::Num(*score));
+                o.obj_set("linkGrade", Json::str(grade));
+                o.obj_set("rssiDbm", Json::Num(round2(*rssi)));
+                o.obj_set("jitterMs", Json::Num(round2(*jitter)));
+                o.obj_set("packetLossPct", Json::Num(round2(*loss)));
                 o
             })
             .collect();
         out.obj_set("devices", Json::Arr(per));
         out
+    }
+
+    /// One-click self-tuning: calibrates any connected audio device that
+    /// has no measured latency yet, adopts the suggested safety buffer
+    /// while the group is drifting, and re-aligns the group. Drivers
+    /// without calibration support simply keep their spec values.
+    pub fn optimize_sync(&self) -> Result<Json, String> {
+        let before = self.sync_analysis();
+        let mut actions: Vec<String> = Vec::new();
+        let mut calibrated: Vec<String> = Vec::new();
+
+        let candidates: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .devices_cache
+                .iter()
+                .filter(|d| d.dev_connected() && d.audio_supports_audio())
+                .filter(|d| {
+                    !matches!(
+                        d.get("audio").and_then(|a| a.get("measuredLatencyMs")),
+                        Some(Json::Num(_))
+                    )
+                })
+                .map(|d| d.dev_id())
+                .collect()
+        };
+        for id in &candidates {
+            if self.calibrate_device(id).is_ok() {
+                calibrated.push(id.clone());
+            }
+        }
+        if !calibrated.is_empty() {
+            actions.push(format!(
+                "Calibrated {} device(s): {}",
+                calibrated.len(),
+                calibrated.join(", ")
+            ));
+        }
+
+        let safety_before = before
+            .get("safetyBufferMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(12.0);
+        let suggested = before
+            .get("suggestedSafetyMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(safety_before);
+        if suggested > safety_before {
+            let mut patch = Json::new_obj();
+            patch.obj_set("safetyBufferMs", Json::Num(suggested));
+            self.update_sync_config(&patch)?;
+            actions.push(format!(
+                "Raised safety buffer {}ms → {}ms",
+                format_num(safety_before),
+                format_num(suggested)
+            ));
+        }
+
+        let has_audio = before
+            .get("devices")
+            .and_then(|v| v.as_arr())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let sync_on = before
+            .get("syncEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let drifting = before
+            .get("maxPhaseErrorMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            > 1.0;
+        if has_audio && (!sync_on || drifting || !actions.is_empty()) {
+            self.auto_align_all()?;
+            actions.push("Auto-aligned group to the master clock".to_string());
+        } else {
+            self.recompute_sync(true)?;
+        }
+
+        let after = self.sync_analysis();
+        let safety_after = after
+            .get("safetyBufferMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(safety_before);
+        self.log(
+            "sync",
+            &format!(
+                "Sync optimizer: {} action(s) — target {}ms, Δ {}ms.",
+                actions.len(),
+                format_num(
+                    after
+                        .get("masterTargetLatencyMs")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0)
+                ),
+                format_num(
+                    after
+                        .get("maxPhaseErrorMs")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0)
+                )
+            ),
+        );
+        self.emit_snapshot()?;
+
+        let mut out = Json::new_obj();
+        out.obj_set(
+            "actions",
+            Json::Arr(actions.iter().map(|a| Json::str(a)).collect()),
+        );
+        out.obj_set(
+            "calibratedDeviceIds",
+            Json::Arr(calibrated.iter().map(|c| Json::str(c)).collect()),
+        );
+        out.obj_set("safetyBeforeMs", Json::Num(safety_before));
+        out.obj_set("safetyAfterMs", Json::Num(safety_after));
+        out.obj_set("analysisBefore", before);
+        out.obj_set("analysisAfter", after);
+        Ok(out)
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.lock().unwrap().len()
     }
 
     pub fn recompute_sync(&self, apply_to_driver: bool) -> Result<(), String> {

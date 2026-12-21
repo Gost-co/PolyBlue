@@ -16,6 +16,9 @@ Usage:
   polyblue disconnect <mac1> [mac2 ...]  Disconnect one or more devices
   polyblue sync align                    Auto-align all active audio outputs to 0.0 ms delta
   polyblue sync offset <mac> <ms>        Set fine latency offset (-250 to +250 ms)
+  polyblue sync analysis                 Show bottleneck device & leave-one-out target
+  polyblue sync optimize                 Calibrate + adopt suggested safety + re-align
+  polyblue metrics                       Show daemon request counters & uptime
   polyblue group list                    List saved multi-device scenes
   polyblue group run <group-id>          Launch all devices in a group simultaneously
   polyblue doctor                        Display OS stack diagnostics & LAN remote URLs
@@ -334,6 +337,31 @@ fn inspect_tools(tools: &Json) -> String {
 
 fn dispatch(cmd: &str, args: &[String], client: &Client) -> Result<i32, String> {
     match cmd {
+        "metrics" => {
+            let m = client.request("GET", "/api/metrics", None)?;
+            println!(
+                "Driver {} · active links {} · sync {} · uptime {}s",
+                jval(m.get("driver")),
+                jnum(m.get("activeLinks"), "0"),
+                if m.get("syncLocked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "LOCKED"
+                } else {
+                    "—"
+                },
+                jnum(m.get("uptimeSec"), "0")
+            );
+            println!(
+                "Requests {} (api {}, static {}) · bytes {} · 4xx {} · 5xx {} · WS subscribers {}",
+                jnum(m.get("requestsTotal"), "0"),
+                jnum(m.get("apiRequests"), "0"),
+                jnum(m.get("staticRequests"), "0"),
+                jnum(m.get("responseBytes"), "0"),
+                jnum(m.get("clientErrors4xx"), "0"),
+                jnum(m.get("serverErrors5xx"), "0"),
+                jnum(m.get("wsSubscribers"), "0")
+            );
+            Ok(0)
+        }
         "status" => {
             cmd_status(client)?;
             Ok(0)
@@ -450,7 +478,75 @@ fn dispatch(cmd: &str, args: &[String], client: &Client) -> Result<i32, String> 
                     );
                     Ok(0)
                 }
-                _ => Err("Usage: polyblue sync align | polyblue sync offset <mac> <ms>".to_string()),
+                Some("analysis") => {
+                    let a = client.request("GET", "/api/sync/analysis", None)?;
+                    println!(
+                        "Master target: {} ms (safety {} ms, suggested {} ms, Δ {} ms)",
+                        jnum(a.get("masterTargetLatencyMs"), "0"),
+                        jnum(a.get("safetyBufferMs"), "0"),
+                        jnum(a.get("suggestedSafetyMs"), "0"),
+                        jnum(a.get("maxPhaseErrorMs"), "0")
+                    );
+                    match a.get("bottleneck") {
+                        Some(b) if !matches!(b, Json::Null) => {
+                            println!(
+                                "Bottleneck: {} ({}) at {} ms — link {} ({})",
+                                jval(b.get("name")),
+                                jval(b.get("codec")),
+                                jnum(b.get("baseLatencyMs"), "0"),
+                                jval(b.get("linkGrade")),
+                                jnum(b.get("linkScore"), "0")
+                            );
+                        }
+                        _ => println!("Bottleneck: none (no audio outputs connected)"),
+                    }
+                    println!(
+                        "Target without bottleneck: {} ms",
+                        jnum(a.get("targetWithoutBottleneckMs"), "0")
+                    );
+                    if let Some(devs) = a.get("devices").and_then(|v| v.as_arr()) {
+                        for d in devs {
+                            println!(
+                                "  {}  {}  {}  {} ms  {}%  link {} ({})  {} dBm  jitter {} ms  loss {}%",
+                                pad(&jval(d.get("id")), 18),
+                                pad(&jval(d.get("name")), 24),
+                                pad(&jval(d.get("codec")), 8),
+                                pad(&jnum(d.get("baseLatencyMs"), "0"), 7),
+                                pad(&jnum(d.get("sharePct"), "0"), 6),
+                                jval(d.get("linkGrade")),
+                                jnum(d.get("linkScore"), "0"),
+                                jnum(d.get("rssiDbm"), "0"),
+                                jnum(d.get("jitterMs"), "0"),
+                                jnum(d.get("packetLossPct"), "0")
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                Some("optimize") => {
+                    let r = client.request("POST", "/api/sync/optimize", None)?;
+                    match r.get("actions").and_then(|v| v.as_arr()) {
+                        Some(actions) if !actions.is_empty() => {
+                            for a in actions {
+                                println!("• {}", jval(Some(a)));
+                            }
+                        }
+                        _ => println!("Already optimal — nothing to change."),
+                    }
+                    if let Some(after) = r.get("analysisAfter") {
+                        println!(
+                            "Master target: {} ms (safety {} ms, Δ {} ms)",
+                            jnum(after.get("masterTargetLatencyMs"), "0"),
+                            jnum(after.get("safetyBufferMs"), "0"),
+                            jnum(after.get("maxPhaseErrorMs"), "0")
+                        );
+                    }
+                    Ok(0)
+                }
+                _ => Err(
+                    "Usage: polyblue sync align | polyblue sync offset <mac> <ms> | polyblue sync analysis | polyblue sync optimize"
+                        .to_string(),
+                ),
             }
         }
         "group" => match args.first().map(|s| s.as_str()) {

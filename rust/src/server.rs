@@ -9,11 +9,35 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 const BODY_LIMIT: usize = 1_048_576;
+
+/// Process-lifetime HTTP counters surfaced at `GET /api/metrics`.
+static METRICS_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static METRICS_API: AtomicU64 = AtomicU64::new(0);
+static METRICS_STATIC: AtomicU64 = AtomicU64::new(0);
+static METRICS_BYTES: AtomicU64 = AtomicU64::new(0);
+static METRICS_4XX: AtomicU64 = AtomicU64::new(0);
+static METRICS_5XX: AtomicU64 = AtomicU64::new(0);
+
+fn record_metrics(status: u16, bytes: u64, req: &Request) {
+    METRICS_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    METRICS_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    if (400..500).contains(&status) {
+        METRICS_4XX.fetch_add(1, Ordering::Relaxed);
+    } else if status >= 500 {
+        METRICS_5XX.fetch_add(1, Ordering::Relaxed);
+    }
+    if req.path.starts_with("/api") {
+        METRICS_API.fetch_add(1, Ordering::Relaxed);
+    } else if req.path != "/ws" {
+        METRICS_STATIC.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -76,6 +100,8 @@ struct CachedFile {
     mtime_secs: u64,
     len: u64,
     bytes: Arc<[u8]>,
+    /// Lazily generated gzip variant (only for compressible types >= 4 KiB).
+    gz: Option<Arc<[u8]>>,
 }
 
 type StaticCache = Arc<Mutex<HashMap<PathBuf, Arc<CachedFile>>>>;
@@ -644,10 +670,13 @@ fn write_response_with_len(
     }
     head.push_str("\r\n");
     writer.write_all(head.as_bytes())?;
+    let body_len = resp.body.len() as u64;
     if !resp.body.is_empty() {
         writer.write_all(resp.body.as_slice())?;
     }
-    writer.flush()
+    writer.flush()?;
+    record_metrics(resp.status, head.len() as u64 + body_len, req);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -726,6 +755,46 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
                 Response::error(status, &message)
             }
         };
+    }
+    if segments == ["api", "metrics"] && method == "GET" {
+        let (driver, active_links, sync_locked, uptime_sec) = engine
+            .health_fast()
+            .unwrap_or_else(|_| (String::new(), 0, false, 0));
+        let mut o = Json::new_obj();
+        o.obj_set("ok", Json::Bool(true));
+        o.obj_set("driver", Json::str(driver));
+        o.obj_set("activeLinks", Json::Num(active_links as f64));
+        o.obj_set("syncLocked", Json::Bool(sync_locked));
+        o.obj_set("uptimeSec", Json::Num(uptime_sec as f64));
+        o.obj_set(
+            "requestsTotal",
+            Json::Num(METRICS_REQUESTS.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "apiRequests",
+            Json::Num(METRICS_API.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "staticRequests",
+            Json::Num(METRICS_STATIC.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "responseBytes",
+            Json::Num(METRICS_BYTES.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "clientErrors4xx",
+            Json::Num(METRICS_4XX.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "serverErrors5xx",
+            Json::Num(METRICS_5XX.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "wsSubscribers",
+            Json::Num(engine.subscriber_count() as f64),
+        );
+        return Response::json(200, &o);
     }
     if segments == ["api", "state"] && (method == "GET" || method == "HEAD") {
         return match engine.snapshot_string() {
@@ -874,6 +943,9 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
     }
     if segments == ["api", "sync", "analysis"] && method == "GET" {
         return Response::json(200, &engine.sync_analysis());
+    }
+    if segments == ["api", "sync", "optimize"] && method == "POST" {
+        return engine_result(engine.optimize_sync(), |o| Response::json(200, &o));
     }
 
     // --- Lab: simulated RF interference (virtual driver) ---
@@ -1034,6 +1106,83 @@ fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request, cache: &StaticCach
     None
 }
 
+fn is_compressible_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(mime, "application/json" | "application/xml" | "image/svg+xml")
+}
+
+fn accepts_gzip(req: &Request) -> bool {
+    let Some(value) = req.header("accept-encoding") else {
+        return false;
+    };
+    value.split(',').any(|part| {
+        let mut params = part.split(';');
+        let enc = params.next().unwrap_or("").trim();
+        if !enc.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        // Reject explicit q=0 (client refused gzip).
+        !params.any(|p| {
+            let p = p.trim();
+            p.strip_prefix("q=")
+                .and_then(|q| q.trim().parse::<f64>().ok())
+                .map(|q| q <= 0.0)
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// Compresses with the system `gzip` (best-effort: `None` when unavailable
+/// or when the output would not shrink). Runs at most once per cached file.
+fn gzip_bytes(raw: &[u8]) -> Option<Arc<[u8]>> {
+    let mut child = Command::new("gzip")
+        .args(["-c", "-6"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let data = raw.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&data);
+        let _ = stdin.flush();
+    });
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    let _ = writer.join();
+    if !child.wait().ok()?.success() {
+        return None;
+    }
+    Some(Arc::from(out))
+}
+
+fn gzip_and_cache(path: &Path, entry: &Arc<CachedFile>, cache: &StaticCache) -> Option<Arc<[u8]>> {
+    let gz = gzip_bytes(&entry.bytes)?;
+    if gz.len() >= entry.bytes.len() {
+        return None;
+    }
+    {
+        let mut map = cache.lock().unwrap();
+        let still_fresh = map
+            .get(path)
+            .map(|cur| cur.mtime_secs == entry.mtime_secs && cur.len == entry.len)
+            .unwrap_or(false);
+        if still_fresh {
+            map.insert(
+                path.to_path_buf(),
+                Arc::new(CachedFile {
+                    mtime_secs: entry.mtime_secs,
+                    len: entry.len,
+                    bytes: Arc::clone(&entry.bytes),
+                    gz: Some(Arc::clone(&gz)),
+                }),
+            );
+        }
+    }
+    Some(gz)
+}
+
 fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Response> {
     let metadata = std::fs::metadata(path).ok()?;
     let mtime_secs = metadata
@@ -1042,8 +1191,14 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())?;
 
+    let file_len = metadata.len();
+    let mime = mime_type(path);
+    let compressible = file_len >= 4096 && is_compressible_mime(mime);
     let mut extra = vec![("Cache-Control".to_string(), "public, max-age=0".to_string())];
     extra.push(("Last-Modified".to_string(), format_http_date(mtime_secs)));
+    if compressible {
+        extra.push(("Vary".to_string(), "Accept-Encoding".to_string()));
+    }
 
     if let Some(ims) = req.header("if-modified-since") {
         if let Some(ims_secs) = parse_http_date(ims) {
@@ -1061,39 +1216,59 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
 
     // Serve from the in-memory cache when mtime+size still match the file;
     // this avoids a disk read + allocation on every asset request.
-    let file_len = metadata.len();
-    let cached = {
-        let map = cache.lock().unwrap();
-        map.get(path)
-            .filter(|c| c.mtime_secs == mtime_secs && c.len == file_len)
-            .map(|c| Arc::clone(&c.bytes))
-    };
-    let bytes: Arc<[u8]> = match cached {
-        Some(b) => b,
-        None => {
-            let raw = std::fs::read(path).ok()?;
-            let arc: Arc<[u8]> = Arc::from(raw);
-            if file_len <= 8 * 1024 * 1024 {
-                let mut map = cache.lock().unwrap();
-                if map.len() > 512 {
-                    map.clear();
+    let entry: Arc<CachedFile> = {
+        let hit = {
+            let map = cache.lock().unwrap();
+            map.get(path)
+                .filter(|c| c.mtime_secs == mtime_secs && c.len == file_len)
+                .map(Arc::clone)
+        };
+        match hit {
+            Some(e) => e,
+            None => {
+                let raw = std::fs::read(path).ok()?;
+                let arc: Arc<[u8]> = Arc::from(raw);
+                let fresh = Arc::new(CachedFile {
+                    mtime_secs,
+                    len: file_len,
+                    bytes: Arc::clone(&arc),
+                    gz: None,
+                });
+                if file_len <= 8 * 1024 * 1024 {
+                    let mut map = cache.lock().unwrap();
+                    if map.len() > 512 {
+                        map.clear();
+                    }
+                    map.insert(path.to_path_buf(), Arc::clone(&fresh));
                 }
-                map.insert(
-                    path.to_path_buf(),
-                    Arc::new(CachedFile {
-                        mtime_secs,
-                        len: file_len,
-                        bytes: Arc::clone(&arc),
-                    }),
-                );
+                fresh
             }
-            arc
         }
     };
+
+    // Gzip variant for compressible assets when the client accepts it
+    // (generated once via the system gzip, then cached alongside).
+    if compressible && accepts_gzip(req) {
+        if let Some(gz) = entry
+            .gz
+            .clone()
+            .or_else(|| gzip_and_cache(path, &entry, cache))
+        {
+            extra.push(("Content-Encoding".to_string(), "gzip".to_string()));
+            return Some(Response {
+                status: 200,
+                body: Body::Shared(gz),
+                content_type: Some(mime),
+                extra_headers: extra,
+                force_close: false,
+            });
+        }
+    }
+
     Some(Response {
         status: 200,
-        body: Body::Shared(bytes),
-        content_type: Some(mime_type(path)),
+        body: Body::Shared(Arc::clone(&entry.bytes)),
+        content_type: Some(mime),
         extra_headers: extra,
         force_close: false,
     })
