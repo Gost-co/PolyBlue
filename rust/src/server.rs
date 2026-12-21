@@ -5,11 +5,12 @@
 
 use crate::engine::Engine;
 use crate::json::Json;
-use std::io::{BufReader, Read, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 const BODY_LIMIT: usize = 1_048_576;
@@ -55,20 +56,78 @@ pub fn serve(engine: Arc<Engine>, host: &str, port: i64) -> Result<(), String> {
     }
 
     let ui_dir = resolve_ui_dir();
+    let cache = new_static_cache();
+    let pool = ThreadPool::new(Arc::clone(&engine), ui_dir, Arc::clone(&cache));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let engine = Arc::clone(&engine);
-                let ui = ui_dir.clone();
-                std::thread::Builder::new()
-                    .name("polyblue-http".to_string())
-                    .spawn(move || handle_connection(stream, engine, ui))
-                    .ok();
+                let _ = stream.set_nodelay(true);
+                pool.execute(stream);
             }
             Err(_) => continue,
         }
     }
     Ok(())
+}
+
+/// In-memory cache of static UI assets, validated by mtime+size so the
+/// 675 KB Three.js bundle is read from disk once, not per request.
+struct CachedFile {
+    mtime_secs: u64,
+    len: u64,
+    bytes: Arc<[u8]>,
+}
+
+type StaticCache = Arc<Mutex<HashMap<PathBuf, Arc<CachedFile>>>>;
+
+fn new_static_cache() -> StaticCache {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// Bounded worker pool for short-lived HTTP connections (replaces
+/// thread-per-connection). WebSocket upgrades are handed off to dedicated
+/// threads inside `handle_connection`, so long-lived sockets never squat
+/// pool workers. The bounded queue provides backpressure at the accept loop.
+struct ThreadPool {
+    tx: mpsc::SyncSender<TcpStream>,
+}
+
+impl ThreadPool {
+    fn new(engine: Arc<Engine>, ui_dir: Option<PathBuf>, cache: StaticCache) -> ThreadPool {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 32);
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(workers * 4);
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..workers {
+            let rx = Arc::clone(&rx);
+            let engine = Arc::clone(&engine);
+            let ui_dir = ui_dir.clone();
+            let cache = Arc::clone(&cache);
+            std::thread::Builder::new()
+                .name(format!("polyblue-http-{}", i))
+                .spawn(move || loop {
+                    let stream = {
+                        let guard = match rx.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard.recv()
+                    };
+                    match stream {
+                        Ok(s) => handle_connection(s, Arc::clone(&engine), ui_dir.clone(), Arc::clone(&cache)),
+                        Err(_) => break,
+                    }
+                })
+                .ok();
+        }
+        ThreadPool { tx }
+    }
+
+    fn execute(&self, stream: TcpStream) {
+        let _ = self.tx.send(stream);
+    }
 }
 
 fn resolve_ui_dir() -> Option<PathBuf> {
@@ -134,9 +193,38 @@ impl Request {
     }
 }
 
+enum Body {
+    Empty,
+    Bytes(Vec<u8>),
+    /// Zero-copy reference to a cached static file's bytes.
+    Shared(Arc<[u8]>),
+}
+
+impl Body {
+    fn len(&self) -> usize {
+        match self {
+            Body::Empty => 0,
+            Body::Bytes(b) => b.len(),
+            Body::Shared(b) => b.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Body::Empty => &[],
+            Body::Bytes(b) => b,
+            Body::Shared(b) => b,
+        }
+    }
+}
+
 struct Response {
     status: u16,
-    body: Vec<u8>,
+    body: Body,
     content_type: Option<&'static str>,
     extra_headers: Vec<(String, String)>,
     force_close: bool,
@@ -144,9 +232,13 @@ struct Response {
 
 impl Response {
     fn json(status: u16, value: &Json) -> Response {
+        Response::json_text(status, value.to_string_compact())
+    }
+
+    fn json_text(status: u16, text: String) -> Response {
         Response {
             status,
-            body: value.to_string_compact().into_bytes(),
+            body: Body::Bytes(text.into_bytes()),
             content_type: Some("application/json; charset=utf-8"),
             extra_headers: Vec::new(),
             force_close: false,
@@ -156,7 +248,7 @@ impl Response {
     fn empty(status: u16) -> Response {
         Response {
             status,
-            body: Vec::new(),
+            body: Body::Empty,
             content_type: None,
             extra_headers: Vec::new(),
             force_close: false,
@@ -178,35 +270,27 @@ fn status_error(message: &str) -> u16 {
     }
 }
 
-fn read_line_limited(reader: &mut BufReader<TcpStream>) -> Option<String> {
-    let mut line = String::new();
-    let mut total = 0usize;
-    loop {
-        let mut byte = [0u8; 1];
-        match reader.read(&mut byte) {
-            Ok(0) => {
-                if line.is_empty() {
-                    return None;
-                }
-                break;
+fn read_line_limited(reader: &mut impl BufRead) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    match reader.read_until(b'\n', &mut buf) {
+        Ok(0) => None,
+        Ok(_) => {
+            if buf.len() > 65536 {
+                return None;
             }
-            Ok(_) => {
-                total += 1;
-                if total > 65536 {
-                    return None;
-                }
-                if byte[0] == b'\n' {
-                    break;
-                }
-                line.push(byte[0] as char);
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
             }
-            Err(_) => return None,
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            Some(String::from_utf8_lossy(&buf).into_owned())
         }
+        Err(_) => None,
     }
-    Some(line.trim_end_matches('\r').to_string())
 }
 
-fn read_exact_bytes(reader: &mut BufReader<TcpStream>, n: usize) -> Option<Vec<u8>> {
+fn read_exact_bytes(reader: &mut impl BufRead, n: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; n];
     let mut filled = 0;
     while filled < n {
@@ -219,7 +303,7 @@ fn read_exact_bytes(reader: &mut BufReader<TcpStream>, n: usize) -> Option<Vec<u
     Some(buf)
 }
 
-fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+fn read_chunked_body(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let size_line = read_line_limited(reader)?;
@@ -249,7 +333,7 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
     Some(body)
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>, remote: SocketAddr) -> Option<Request> {
+fn read_request(reader: &mut impl BufRead, remote: SocketAddr) -> Option<Request> {
     // Skip leading empty lines (tolerated by RFC 9112).
     let mut request_line = String::new();
     for _ in 0..4 {
@@ -393,8 +477,15 @@ fn cors_origin_allowed(origin: &str, host_header: &str) -> bool {
     hostname == req_host || is_private_or_loopback_host(&hostname)
 }
 
-fn handle_connection(stream: TcpStream, engine: Arc<Engine>, ui_dir: Option<PathBuf>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+fn handle_connection(
+    stream: TcpStream,
+    engine: Arc<Engine>,
+    ui_dir: Option<PathBuf>,
+    cache: StaticCache,
+) {
+    // Pooled workers use a short idle timeout so keep-alive sockets cannot
+    // squat on the pool; the WebSocket hand-off resets it to blocking.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_nodelay(true);
     let remote = stream.peer_addr().unwrap_or_else(|_| {
         "127.0.0.1:0".parse().expect("static loopback addr")
@@ -403,8 +494,8 @@ fn handle_connection(stream: TcpStream, engine: Arc<Engine>, ui_dir: Option<Path
         Ok(s) => s,
         Err(_) => return,
     };
-    let mut reader = BufReader::new(read_half);
-    let mut writer = stream;
+    let mut reader = BufReader::with_capacity(16 * 1024, read_half);
+    let mut writer = BufWriter::with_capacity(16 * 1024, stream);
 
     loop {
         let req = match read_request(&mut reader, remote) {
@@ -451,8 +542,21 @@ fn handle_connection(stream: TcpStream, engine: Arc<Engine>, ui_dir: Option<Path
 
         // WebSocket upgrade (path /ws) — handled before the LAN gate because
         // the TS gate for sockets runs inside the ws connection handler.
+        // Long-lived sockets get a dedicated thread so they never hold a
+        // pool worker; the socket timeout is reset to blocking first.
         if is_ws_upgrade(&req) {
-            handle_ws(reader, writer, &engine, &req);
+            if writer.flush().is_err() {
+                return;
+            }
+            let tcp_writer = match writer.into_inner() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let _ = reader.get_ref().set_read_timeout(None);
+            std::thread::Builder::new()
+                .name("polyblue-ws".to_string())
+                .spawn(move || handle_ws(reader, tcp_writer, &engine, &req))
+                .ok();
             return;
         }
 
@@ -468,12 +572,12 @@ fn handle_connection(stream: TcpStream, engine: Arc<Engine>, ui_dir: Option<Path
             break;
         }
 
-        let resp = route(&req, &engine, &ui_dir);
+        let resp = route(&req, &engine, &ui_dir, &cache);
         let keep = req.keep_alive() && !resp.force_close;
         let content_length_override = if req.method == "HEAD" { Some(resp.body.len()) } else { None };
         let mut resp = resp;
         if req.method == "HEAD" {
-            resp.body = Vec::new();
+            resp.body = Body::Empty;
         }
         if write_response_with_len(&mut writer, &req, resp, allowed_origin.as_deref(), !keep, content_length_override).is_err() {
             break;
@@ -500,7 +604,7 @@ fn status_text(status: u16) -> &'static str {
 }
 
 fn write_response(
-    writer: &mut TcpStream,
+    writer: &mut impl Write,
     req: &Request,
     resp: Response,
     allowed_origin: Option<&str>,
@@ -510,7 +614,7 @@ fn write_response(
 }
 
 fn write_response_with_len(
-    writer: &mut TcpStream,
+    writer: &mut impl Write,
     req: &Request,
     resp: Response,
     allowed_origin: Option<&str>,
@@ -541,7 +645,7 @@ fn write_response_with_len(
     head.push_str("\r\n");
     writer.write_all(head.as_bytes())?;
     if !resp.body.is_empty() {
-        writer.write_all(&resp.body)?;
+        writer.write_all(resp.body.as_slice())?;
     }
     writer.flush()
 }
@@ -595,7 +699,7 @@ fn truthy(v: Option<&Json>) -> bool {
     }
 }
 
-fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>) -> Response {
+fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &StaticCache) -> Response {
     // Split raw path into segments, then decode each (Express param semantics).
     let raw_segments: Vec<&str> = req.path.split('/').collect();
     let segments: Vec<String> = raw_segments
@@ -607,18 +711,30 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>) -> Respo
 
     // --- Health & Snapshot ---
     if segments == ["api", "health"] && method == "GET" {
-        return engine_result(engine.get_snapshot(), |snap| {
-            let mut o = Json::new_obj();
-            o.obj_set("ok", Json::Bool(true));
-            o.obj_set("driver", snap.get("adapter").and_then(|a| a.get("driver")).cloned().unwrap_or(Json::Null));
-            o.obj_set("activeLinks", snap.get("adapter").and_then(|a| a.get("activeLinks")).cloned().unwrap_or(Json::Num(0.0)));
-            o.obj_set("syncLocked", snap.get("sync").and_then(|s| s.get("syncLocked")).cloned().unwrap_or(Json::Null));
-            o.obj_set("uptimeSec", snap.get("diagnostics").and_then(|d| d.get("uptimeSec")).cloned().unwrap_or(Json::Num(0.0)));
-            Response::json(200, &o)
-        });
+        return match engine.health_fast() {
+            Ok((driver, active_links, sync_locked, uptime_sec)) => {
+                let mut o = Json::new_obj();
+                o.obj_set("ok", Json::Bool(true));
+                o.obj_set("driver", Json::str(driver));
+                o.obj_set("activeLinks", Json::Num(active_links as f64));
+                o.obj_set("syncLocked", Json::Bool(sync_locked));
+                o.obj_set("uptimeSec", Json::Num(uptime_sec as f64));
+                Response::json(200, &o)
+            }
+            Err(message) => {
+                let status = status_error(&message);
+                Response::error(status, &message)
+            }
+        };
     }
     if segments == ["api", "state"] && (method == "GET" || method == "HEAD") {
-        return engine_result(engine.get_snapshot(), |snap| Response::json(200, &snap));
+        return match engine.snapshot_string() {
+            Ok(text) => Response::json_text(200, text),
+            Err(message) => {
+                let status = status_error(&message);
+                Response::error(status, &message)
+            }
+        };
     }
 
     // --- Adapter controls ---
@@ -811,10 +927,10 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>) -> Respo
     // --- Static UI + SPA fallback ---
     if (method == "GET" || method == "HEAD") && !req.path.starts_with("/api") && req.path != "/ws" {
         if let Some(dir) = ui_dir {
-            if let Some(resp) = serve_static(dir, &req.path, req) {
+            if let Some(resp) = serve_static(dir, &req.path, req, cache) {
                 return resp;
             }
-            if let Some(resp) = serve_file(&dir.join("index.html"), req) {
+            if let Some(resp) = serve_file(&dir.join("index.html"), req, cache) {
                 return resp;
             }
         }
@@ -851,7 +967,7 @@ fn mime_type(path: &Path) -> &'static str {
     }
 }
 
-fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request) -> Option<Response> {
+fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request, cache: &StaticCache) -> Option<Response> {
     let decoded = percent_decode(raw_path);
     let mut parts: Vec<String> = Vec::new();
     for part in decoded.split('/') {
@@ -862,7 +978,7 @@ fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request) -> Option<Response
             if parts.pop().is_none() {
                 return Some(Response {
                     status: 403,
-                    body: b"Forbidden".to_vec(),
+                    body: Body::Bytes(b"Forbidden".to_vec()),
                     content_type: Some("text/plain; charset=utf-8"),
                     extra_headers: Vec::new(),
                     force_close: false,
@@ -874,18 +990,18 @@ fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request) -> Option<Response
     }
     let target = parts.iter().fold(ui_dir.to_path_buf(), |acc, p| acc.join(p));
     if target.is_file() {
-        return serve_file(&target, req);
+        return serve_file(&target, req, cache);
     }
     if target.is_dir() {
         let index = target.join("index.html");
         if index.is_file() {
-            return serve_file(&index, req);
+            return serve_file(&index, req, cache);
         }
     }
     None
 }
 
-fn serve_file(path: &Path, req: &Request) -> Option<Response> {
+fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Response> {
     let metadata = std::fs::metadata(path).ok()?;
     let mtime_secs = metadata
         .modified()
@@ -901,7 +1017,7 @@ fn serve_file(path: &Path, req: &Request) -> Option<Response> {
             if ims_secs >= mtime_secs {
                 return Some(Response {
                     status: 304,
-                    body: Vec::new(),
+                    body: Body::Empty,
                     content_type: None,
                     extra_headers: extra,
                     force_close: false,
@@ -910,10 +1026,40 @@ fn serve_file(path: &Path, req: &Request) -> Option<Response> {
         }
     }
 
-    let bytes = std::fs::read(path).ok()?;
+    // Serve from the in-memory cache when mtime+size still match the file;
+    // this avoids a disk read + allocation on every asset request.
+    let file_len = metadata.len();
+    let cached = {
+        let map = cache.lock().unwrap();
+        map.get(path)
+            .filter(|c| c.mtime_secs == mtime_secs && c.len == file_len)
+            .map(|c| Arc::clone(&c.bytes))
+    };
+    let bytes: Arc<[u8]> = match cached {
+        Some(b) => b,
+        None => {
+            let raw = std::fs::read(path).ok()?;
+            let arc: Arc<[u8]> = Arc::from(raw);
+            if file_len <= 8 * 1024 * 1024 {
+                let mut map = cache.lock().unwrap();
+                if map.len() > 512 {
+                    map.clear();
+                }
+                map.insert(
+                    path.to_path_buf(),
+                    Arc::new(CachedFile {
+                        mtime_secs,
+                        len: file_len,
+                        bytes: Arc::clone(&arc),
+                    }),
+                );
+            }
+            arc
+        }
+    };
     Some(Response {
         status: 200,
-        body: bytes,
+        body: Body::Shared(bytes),
         content_type: Some(mime_type(path)),
         extra_headers: extra,
         force_close: false,
@@ -1162,11 +1308,9 @@ fn handle_ws(mut reader: BufReader<TcpStream>, writer: TcpStream, engine: &Arc<E
     let rx = engine.subscribe();
 
     // Initial snapshot frame (received events queue behind it).
-    if let Ok(snap) = engine.get_snapshot() {
-        let mut event = Json::new_obj();
-        event.obj_set("type", Json::str("snapshot"));
-        event.obj_set("payload", snap);
-        if !ws_send_frame(&writer, 1, event.to_string_compact().as_bytes()) {
+    if let Ok(snap_text) = engine.snapshot_string() {
+        let frame = format!("{{\"type\":\"snapshot\",\"payload\":{}}}", snap_text);
+        if !ws_send_frame(&writer, 1, frame.as_bytes()) {
             return;
         }
     }

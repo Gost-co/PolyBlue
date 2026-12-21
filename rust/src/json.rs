@@ -132,6 +132,12 @@ impl Json {
         out
     }
 
+    /// Streams compact JSON into an existing buffer (avoids allocating an
+    /// intermediate string — used by the snapshot hot path).
+    pub fn write_compact(&self, out: &mut String) {
+        write_value(out, self);
+    }
+
     /// Emulates JS `JSON.stringify` number formatting: integers print without
     /// a decimal point; other values use the shortest round-trip decimal.
     /// Rust's `{}` for f64 does the same (e.g. `1.5`, `0.06`, `33.33333…`).

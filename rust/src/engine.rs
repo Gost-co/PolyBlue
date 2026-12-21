@@ -214,9 +214,7 @@ impl Engine {
 
     pub fn get_settings(&self) -> Json {
         self.store
-            .get()
-            .get("settings")
-            .cloned()
+            .get_field("settings")
             .unwrap_or_else(Json::new_obj)
     }
 
@@ -276,6 +274,123 @@ impl Engine {
         snap.obj_set("diagnostics", diagnostics);
         snap.obj_set("serverTime", Json::Num(now_ms() as f64));
         Ok(snap)
+    }
+
+    /// Fast path for `/api/health`: only the four reported fields, no
+    /// devices/store deep clones.
+    pub fn health_fast(&self) -> Result<(String, i64, bool, i64), String> {
+        let driver = self.driver()?;
+        let adapter = driver.get_adapter_info();
+        let driver_name = adapter
+            .get("driver")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let active_links = adapter
+            .get("activeLinks")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as i64;
+        let sync_locked = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .sync_state
+                .get("syncLocked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        };
+        let uptime_sec = js_round((now_ms() - self.started_at) as f64 / 1000.0) as i64;
+        Ok((driver_name, active_links, sync_locked, uptime_sec))
+    }
+
+    /// Serializes the snapshot directly into one string — devices and sync
+    /// state are formatted under the engine lock by reference instead of
+    /// deep-cloning the whole JSON tree first. Byte-identical output to
+    /// `get_snapshot().to_string_compact()` (same key order).
+    pub fn snapshot_string(&self) -> Result<String, String> {
+        let driver = self.driver()?;
+        let adapter = driver.get_adapter_info();
+
+        // Store-backed sections first (store lock never nested in engine lock).
+        let mut settings_str = String::with_capacity(256);
+        self.store.serialize_field("settings", &mut settings_str, "{}");
+        let mut groups_str = String::with_capacity(1024);
+        self.store.serialize_field("groups", &mut groups_str, "[]");
+
+        let mut out = String::with_capacity(32 * 1024);
+        out.push_str("{\"adapter\":");
+        adapter.write_compact(&mut out);
+        out.push_str(",\"sync\":");
+        {
+            let inner = self.inner.lock().unwrap();
+            inner.sync_state.write_compact(&mut out);
+            out.push_str(",\"settings\":");
+            out.push_str(&settings_str);
+            out.push_str(",\"devices\":[");
+            for (i, d) in inner.devices_cache.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                d.write_compact(&mut out);
+            }
+            out.push_str("],\"groups\":");
+            out.push_str(&groups_str);
+        }
+
+        out.push_str(",\"diagnostics\":{");
+        {
+            let probe_slot = self.probe_slot.lock().unwrap();
+            let (platform, os_release) = match &*probe_slot {
+                Some(p) => (p.platform.as_str(), p.os_release.as_str()),
+                None => ("other", ""),
+            };
+            out.push_str("\"platform\":");
+            Json::str(platform).write_compact(&mut out);
+            out.push_str(",\"osRelease\":");
+            Json::str(os_release).write_compact(&mut out);
+            out.push_str(",\"nodeVersion\":");
+            Json::str(&node_version_string()).write_compact(&mut out);
+            out.push_str(",\"uptimeSec\":");
+            Json::Num(js_round((now_ms() - self.started_at) as f64 / 1000.0)).write_compact(&mut out);
+            out.push_str(",\"detectedTools\":");
+            match &*probe_slot {
+                Some(p) => p.detected_tools.write_compact(&mut out),
+                None => out.push_str("{}"),
+            }
+            out.push_str(",\"lanAddresses\":[");
+            if let Some(p) = &*probe_slot {
+                for (i, a) in p.lan_addresses.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    Json::str(a.as_str()).write_compact(&mut out);
+                }
+            }
+            out.push_str("],\"port\":");
+            Json::Num(self.port as f64).write_compact(&mut out);
+            out.push_str(",\"driverNotes\":[");
+            let mut first = true;
+            if let Some(p) = &*probe_slot {
+                for n in &p.notes {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    Json::str(n.as_str()).write_compact(&mut out);
+                }
+            }
+            for n in driver.driver_notes() {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                Json::str(n.as_str()).write_compact(&mut out);
+            }
+            out.push_str("]}");
+        }
+        out.push_str(",\"serverTime\":");
+        Json::Num(now_ms() as f64).write_compact(&mut out);
+        out.push('}');
+        Ok(out)
     }
 
     pub fn initialize(&self) -> Result<(), String> {

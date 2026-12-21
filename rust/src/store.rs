@@ -537,6 +537,22 @@ impl StateStore {
         self.shared.state.lock().unwrap().clone()
     }
 
+    /// Clones only one top-level subtree (hot path for per-request settings
+    /// lookups — avoids deep-cloning the whole persisted state).
+    pub fn get_field(&self, key: &str) -> Option<Json> {
+        self.shared.state.lock().unwrap().get(key).cloned()
+    }
+
+    /// Serializes one top-level subtree compactly without cloning it.
+    /// Writes `fallback` when the key is absent.
+    pub fn serialize_field(&self, key: &str, out: &mut String, fallback: &str) {
+        let state = self.shared.state.lock().unwrap();
+        match state.get(key) {
+            Some(v) => v.write_compact(out),
+            None => out.push_str(fallback),
+        }
+    }
+
     /// Mutate the persisted state in place. Call `save` afterwards (same
     /// contract as the TS store where mutations go through `store.get()`).
     pub fn update<F: FnOnce(&mut Json)>(&self, f: F) {
