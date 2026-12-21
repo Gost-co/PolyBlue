@@ -7,7 +7,8 @@
 //! replaces the `setInterval` watchdog.
 
 use crate::domain::{
-    audio_get_f64, audio_set, clamp, codec_spec, compute_sync_plan, eq_obj, eq_preset, format_num,
+    audio_get_f64, audio_set, best_free_tier, clamp, codec_spec, codec_tier, compute_sync_plan,
+    drift_compensation_ms, effective_codec_params, eq_obj, eq_preset, format_num, is_valid_quality_mode,
     js_round, new_group_id, now_ms, proximity_state, round2, DeviceExt, KalmanDriftEstimator,
 };
 use crate::drivers::detector::{probe_environment, EnvironmentProbe};
@@ -45,9 +46,14 @@ fn event_obj(ty: &str, payload: Json) -> Json {
 }
 
 fn broadcast(subscribers: &Arc<Mutex<Vec<mpsc::Sender<String>>>>, event: &Json) {
-    let serialized = event.to_string_compact();
+    broadcast_str(subscribers, &event.to_string_compact());
+}
+
+/// Sends a pre-serialized event string (hot path for snapshot broadcasts:
+/// no JSON tree clone or re-serialization per emit).
+fn broadcast_str(subscribers: &Arc<Mutex<Vec<mpsc::Sender<String>>>>, serialized: &str) {
     let mut subs = subscribers.lock().unwrap();
-    subs.retain(|tx| tx.send(serialized.clone()).is_ok());
+    subs.retain(|tx| tx.send(serialized.to_string()).is_ok());
 }
 
 fn dedupe_filter(ids: &[String]) -> Vec<String> {
@@ -68,8 +74,88 @@ struct Inner {
     devices_cache: Vec<Json>,
     sync_state: Json,
     drift: HashMap<String, KalmanDriftEstimator>,
+    /// Accumulated clock-drift phase error per device (ms), integrated from
+    /// Kalman-filtered skew each telemetry tick and compensated against the
+    /// plan's applied delays so outputs stay phase-locked over time.
+    drift_accum: HashMap<String, f64>,
+    last_tick_ms: i64,
     connecting_ids: HashSet<String>,
     proximity_cooldown: HashMap<String, i64>,
+}
+
+/// Resolves effective codec quality tiers for connected audio devices.
+/// Explicit modes apply as-is; `auto` (the default) picks the
+/// highest-fidelity tier that still fits the group's current latency
+/// budget, so quality upgrades never raise the sync target. Returns the
+/// (deviceId, codec, tierMode) changes for driver application.
+fn resolve_quality_tiers(inner: &mut Inner) -> Vec<(String, String, String)> {
+    let mut budget = 0.0f64;
+    for dev in inner.devices_cache.iter() {
+        if dev.dev_connected() && dev.audio_supports_audio() {
+            let manual = audio_get_f64(dev, "manualOffsetMs");
+            let intrinsic = audio_get_f64(dev, "intrinsicLatencyMs");
+            budget = budget.max((intrinsic + manual).max(5.0));
+        }
+    }
+    if budget <= 0.0 {
+        return Vec::new();
+    }
+
+    let mut changes = Vec::new();
+    for dev in inner.devices_cache.iter_mut() {
+        if !dev.dev_connected() || !dev.audio_supports_audio() {
+            continue;
+        }
+        let codec = dev
+            .get("audio")
+            .and_then(|a| a.get("codec"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("SBC")
+            .to_string();
+        let spec = codec_spec(&codec);
+        let manual = audio_get_f64(dev, "manualOffsetMs");
+        let mode = dev
+            .get("audio")
+            .and_then(|a| a.get("qualityMode"))
+            .and_then(|v| v.as_str())
+            .filter(|m| is_valid_quality_mode(m))
+            .unwrap_or("auto")
+            .to_string();
+
+        let (tier_mode, latency, bitrate) = if mode == "auto" {
+            match best_free_tier(spec, budget, manual) {
+                Some(t) => (
+                    t.mode.to_string(),
+                    spec.base_latency_ms + t.latency_delta_ms,
+                    t.bitrate_kbps,
+                ),
+                None => {
+                    let (lat, _j, br, _a) = effective_codec_params(&codec, "standard");
+                    ("standard".to_string(), lat, br)
+                }
+            }
+        } else {
+            match codec_tier(&codec, &mode) {
+                Some(t) => (mode.clone(), spec.base_latency_ms + t.latency_delta_ms, t.bitrate_kbps),
+                None => (mode.clone(), spec.base_latency_ms, spec.bitrate_kbps),
+            }
+        };
+
+        let cur_tier = dev
+            .get("audio")
+            .and_then(|a| a.get("qualityTier"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let cur_latency = audio_get_f64(dev, "intrinsicLatencyMs");
+        if cur_tier != tier_mode || (cur_latency - latency).abs() > 1e-9 {
+            audio_set(dev, "qualityTier", Json::str(tier_mode.as_str()));
+            audio_set(dev, "intrinsicLatencyMs", Json::Num(latency));
+            dev.obj_set("bitrateKbps", Json::Num(bitrate));
+            changes.push((dev.dev_id(), codec.clone(), tier_mode));
+        }
+    }
+    changes
 }
 
 pub struct ConnectOutcome {
@@ -157,6 +243,8 @@ impl Engine {
                 devices_cache: Vec::new(),
                 sync_state,
                 drift: HashMap::new(),
+                drift_accum: HashMap::new(),
+                last_tick_ms: 0,
                 connecting_ids: HashSet::new(),
                 proximity_cooldown: HashMap::new(),
             })),
@@ -206,10 +294,11 @@ impl Engine {
         self.emit(&event_obj("device:updated", dev.clone()));
     }
 
-    fn emit_snapshot(&self) -> Result<Json, String> {
-        let snap = self.get_snapshot()?;
-        self.emit(&event_obj("snapshot", snap.clone()));
-        Ok(snap)
+    fn emit_snapshot(&self) -> Result<(), String> {
+        let snap_text = self.snapshot_string()?;
+        let frame = format!("{{\"type\":\"snapshot\",\"payload\":{}}}", snap_text);
+        broadcast_str(&self.subscribers, &frame);
+        Ok(())
     }
 
     pub fn get_settings(&self) -> Json {
@@ -543,9 +632,7 @@ impl Engine {
     fn apply_saved_device_prefs(&self) {
         let prefs = self
             .store
-            .get()
-            .get("devicePrefs")
-            .cloned()
+            .get_field("devicePrefs")
             .unwrap_or_else(Json::new_obj);
         let mut inner = self.inner.lock().unwrap();
         for dev in inner.devices_cache.iter_mut() {
@@ -575,6 +662,14 @@ impl Engine {
                 let prox = p.get("proximity").unwrap().clone();
                 dev.obj_set("proximity", prox);
             }
+            if let Some(qm) = p.get("qualityMode").and_then(|v| v.as_str()) {
+                if is_valid_quality_mode(qm) {
+                    audio_set(dev, "qualityMode", Json::str(qm));
+                    if qm != "auto" {
+                        audio_set(dev, "qualityTier", Json::str(qm));
+                    }
+                }
+            }
             if let Some(codec) = p.get("codec").and_then(|v| v.as_str()) {
                 let supported = dev
                     .get("audio")
@@ -583,9 +678,16 @@ impl Engine {
                     .map(|arr| arr.iter().any(|c| c.as_str() == Some(codec)))
                     .unwrap_or(false);
                 if supported {
-                    let base = codec_spec(codec).base_latency_ms;
+                    let qm = p
+                        .get("qualityMode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("auto");
+                    let (latency, _j, _b, _a) = effective_codec_params(codec, qm);
                     audio_set(dev, "codec", Json::str(codec));
-                    audio_set(dev, "intrinsicLatencyMs", Json::Num(base));
+                    audio_set(dev, "intrinsicLatencyMs", Json::Num(latency));
+                    if qm != "auto" {
+                        audio_set(dev, "qualityTier", Json::str(qm));
+                    }
                 }
             }
         }
@@ -601,7 +703,7 @@ impl Engine {
         if let Some(fav) = dev.get("favorite") {
             pref.obj_set("favorite", fav.clone());
         }
-        for key in ["volume", "routing", "manualOffsetMs", "codec", "eq"] {
+        for key in ["volume", "routing", "manualOffsetMs", "codec", "qualityMode", "eq"] {
             if let Some(v) = audio.get(key) {
                 pref.obj_set(key, v.clone());
             }
@@ -989,6 +1091,7 @@ impl Engine {
         let driver = self.driver()?;
         let mut volume_action: Option<(f64, bool)> = None;
         let mut codec_action: Option<String> = None;
+        let mut reset_drift = false;
 
         {
             let mut inner = self.inner.lock().unwrap();
@@ -1101,7 +1204,46 @@ impl Engine {
                     .unwrap_or(false);
                 if supported {
                     codec_action = Some(codec.to_string());
+                    // A codec switch re-negotiates the clock path; restart
+                    // drift integration for this device (deferred to the
+                    // end of the locked section — `dev` is still borrowed).
+                    reset_drift = true;
                 }
+            }
+
+            if let Some(qm) = patch.get("qualityMode").and_then(|v| v.as_str()) {
+                if is_valid_quality_mode(qm) && dev.audio_supports_audio() {
+                    let codec = dev
+                        .get("audio")
+                        .and_then(|a| a.get("codec"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("SBC")
+                        .to_string();
+                    audio_set(dev, "qualityMode", Json::str(qm));
+                    if qm == "auto" {
+                        // Continuous resolution happens in recompute_sync;
+                        // until then the device sits at the spec base point.
+                        audio_set(dev, "qualityTier", Json::str("auto"));
+                        audio_set(
+                            dev,
+                            "intrinsicLatencyMs",
+                            Json::Num(codec_spec(&codec).base_latency_ms),
+                        );
+                    } else {
+                        let (latency, _j, bitrate, _a) =
+                            effective_codec_params(&codec, qm);
+                        audio_set(dev, "qualityTier", Json::str(qm));
+                        audio_set(dev, "intrinsicLatencyMs", Json::Num(latency));
+                        if dev.dev_connected() {
+                            dev.obj_set("bitrateKbps", Json::Num(bitrate));
+                        }
+                    }
+                    reset_drift = true;
+                }
+            }
+
+            if reset_drift {
+                inner.drift_accum.remove(device_id);
             }
         }
 
@@ -1117,11 +1259,20 @@ impl Engine {
                 let pos = inner.devices_cache.iter().position(|d| d.dev_id() == device_id);
                 match pos {
                     Some(idx) => {
+                        let (latency, _j, bitrate, _a) = {
+                            let dev = &inner.devices_cache[idx];
+                            let tier_mode = dev
+                                .get("audio")
+                                .and_then(|a| a.get("qualityTier"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            effective_codec_params(codec, tier_mode.as_deref().unwrap_or("auto"))
+                        };
                         let dev = &mut inner.devices_cache[idx];
                         audio_set(dev, "codec", Json::str(codec.as_str()));
-                        audio_set(dev, "intrinsicLatencyMs", Json::Num(spec.base_latency_ms));
+                        audio_set(dev, "intrinsicLatencyMs", Json::Num(latency));
                         if dev.dev_connected() {
-                            dev.obj_set("bitrateKbps", Json::Num(spec.bitrate_kbps));
+                            dev.obj_set("bitrateKbps", Json::Num(bitrate));
                         }
                         dev.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string()
                     }
@@ -1151,6 +1302,7 @@ impl Engine {
         self.save_device_pref(&final_dev);
 
         let affects_sync = patch.get("codec").is_some()
+            || patch.get("qualityMode").is_some()
             || patch.get("manualOffsetMs").is_some()
             || patch.get("routing").is_some();
         if affects_sync {
@@ -1279,6 +1431,8 @@ impl Engine {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.drift.clear();
+            inner.drift_accum.clear();
+            inner.last_tick_ms = now_ms();
             inner.sync_state.obj_set("calibratedAt", Json::Num(now_ms() as f64));
         }
         self.recompute_sync(true)?;
@@ -1315,9 +1469,98 @@ impl Engine {
         Ok(self.inner.lock().unwrap().sync_state.clone())
     }
 
+    /// Integrates per-device clock-skew error (Kalman-filtered) since the
+    /// last tick and folds it into the applied delays so phase stays locked
+    /// between sync-plan recomputes. When drift correction is off, the
+    /// accumulated error is still reported in phaseDeltaMs (truthful drift).
+    fn apply_drift_compensation(&self, skews: &HashMap<String, f64>, now: i64) {
+        let mut inner = self.inner.lock().unwrap();
+        let dt_ms = if inner.last_tick_ms == 0 {
+            inner.last_tick_ms = now;
+            0.0
+        } else {
+            let dt = (now - inner.last_tick_ms) as f64;
+            inner.last_tick_ms = now;
+            dt.clamp(0.0, 120_000.0)
+        };
+        if dt_ms <= 0.0 {
+            return;
+        }
+        let correction = inner
+            .sync_state
+            .get("driftCorrection")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // Reference clock = mean filtered skew across connected audio outputs.
+        let mut ref_sum = 0.0f64;
+        let mut ref_n = 0usize;
+        for dev in inner.devices_cache.iter() {
+            if dev.dev_connected() && dev.audio_supports_audio() {
+                if let Some(s) = skews.get(&dev.dev_id()) {
+                    ref_sum += *s;
+                    ref_n += 1;
+                }
+            }
+        }
+        if ref_n == 0 {
+            return;
+        }
+        let ref_skew = ref_sum / ref_n as f64;
+
+        // Phase 1 (read-only): clone the small accumulator map so the cache
+        // borrow stays disjoint, compute new accumulators and adjustments.
+        let mut accum_map = inner.drift_accum.clone();
+        let mut writes: Vec<(usize, f64, f64, f64, f64)> = Vec::new(); // idx, accum, adjApplied, adjEffective, adjPhase
+        let mut stale: Vec<String> = Vec::new();
+        for (idx, dev) in inner.devices_cache.iter().enumerate() {
+            let id = dev.dev_id();
+            if !dev.dev_connected() || !dev.audio_supports_audio() {
+                stale.push(id);
+                continue;
+            }
+            let skew = skews
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| audio_get_f64(dev, "clockDriftPpm"));
+            let accum_entry = accum_map.entry(id.clone()).or_insert(0.0);
+            *accum_entry =
+                (*accum_entry + drift_compensation_ms(skew, ref_skew, dt_ms)).clamp(-40.0, 40.0);
+            let accum = *accum_entry;
+            let plan_applied = audio_get_f64(dev, "appliedDelayMs");
+            let adj_applied = if correction {
+                (plan_applied - accum).max(0.0)
+            } else {
+                plan_applied
+            };
+            let delta = adj_applied - plan_applied;
+            writes.push((
+                idx,
+                accum,
+                round2(adj_applied),
+                round2(audio_get_f64(dev, "effectiveLatencyMs") + delta),
+                round2(audio_get_f64(dev, "phaseDeltaMs") + accum + delta),
+            ));
+        }
+
+        // Phase 2 (apply): persist accumulators, prune stale devices, patch.
+        inner.drift_accum = accum_map;
+        for id in stale {
+            inner.drift_accum.remove(&id);
+        }
+        for (idx, accum, adj_applied, adj_effective, adj_phase) in writes {
+            let dev = &mut inner.devices_cache[idx];
+            let _ = accum;
+            audio_set(dev, "appliedDelayMs", Json::Num(adj_applied));
+            audio_set(dev, "effectiveLatencyMs", Json::Num(adj_effective));
+            audio_set(dev, "phaseDeltaMs", Json::Num(adj_phase));
+        }
+    }
+
     pub fn recompute_sync(&self, apply_to_driver: bool) -> Result<(), String> {
-        let (delays, routing, sync_copy) = {
+        let (delays, routing, sync_copy, quality_changes) = {
             let mut inner = self.inner.lock().unwrap();
+            let quality_changes = resolve_quality_tiers(&mut inner);
             let enabled = inner
                 .sync_state
                 .get("enabled")
@@ -1367,12 +1610,15 @@ impl Engine {
                     audio_set(dev, "phaseDeltaMs", Json::Num(0.0));
                 }
             }
-            (delays, routing, inner.sync_state.clone())
+            (delays, routing, inner.sync_state.clone(), quality_changes)
         };
 
         if apply_to_driver {
             if let Ok(driver) = self.driver() {
                 let _ = driver.apply_sync_delays(&delays, &routing);
+                for (id, codec, tier) in &quality_changes {
+                    let _ = driver.set_device_codec_quality(id, codec, tier);
+                }
             }
         }
 
@@ -1794,6 +2040,7 @@ impl Engine {
         let mut auto_connect_batch: Vec<String> = Vec::new();
         let mut disconnect_batch: Vec<String> = Vec::new();
         let mut warn_logs: Vec<String> = Vec::new();
+        let mut tick_skews: HashMap<String, f64> = HashMap::new();
 
         {
             let mut inner = self.inner.lock().unwrap();
@@ -1853,6 +2100,7 @@ impl Engine {
                         .entry(id.clone())
                         .or_insert_with(KalmanDriftEstimator::new);
                     let (_offset, skew) = estimator.update(synthetic_offset, now);
+                    tick_skews.insert(id.clone(), skew);
                     if drift_correction {
                         let blended = round2(cur_drift * 0.85 + skew * 0.15);
                         let dev = &mut inner.devices_cache[idx];
@@ -1919,6 +2167,7 @@ impl Engine {
         }
 
         let _ = self.recompute_sync(false);
+        self.apply_drift_compensation(&tick_skews, now);
         let _ = self.emit_snapshot();
     }
 }
@@ -2063,6 +2312,128 @@ mod tests {
             dev.get("audio").unwrap().get("intrinsicLatencyMs").and_then(|v| v.as_f64()),
             Some(148.0)
         );
+    }
+
+    #[test]
+    fn auto_quality_upgrades_within_sync_budget() {
+        let engine = test_engine();
+        // Sony (LDAC, 196ms intrinsic) is pre-connected and sets the budget.
+        engine
+            .connect_many(vec!["58:FC:C6:81:F0:2A".to_string()])
+            .expect("connect jbl");
+        let snap = engine.get_snapshot().unwrap();
+        let devices = snap.get("devices").unwrap().as_arr().unwrap();
+        let jbl = devices
+            .iter()
+            .find(|d| d.dev_id() == "58:FC:C6:81:F0:2A")
+            .unwrap();
+        let audio = jbl.get("audio").unwrap();
+        // SBC max tier (bitpool 75): 482 kbps at 194ms — fits Sony's 196ms
+        // budget, so the upgrade is free (sync target stays 208ms).
+        assert_eq!(audio.get("qualityTier").and_then(|v| v.as_str()), Some("max"));
+        assert_eq!(
+            audio.get("intrinsicLatencyMs").and_then(|v| v.as_f64()),
+            Some(194.0)
+        );
+        assert_eq!(jbl.get("bitrateKbps").and_then(|v| v.as_f64()), Some(482.0));
+        let sony = devices
+            .iter()
+            .find(|d| d.dev_id() == "7C:96:D2:4A:1B:88")
+            .unwrap();
+        assert_eq!(
+            sony.get("audio")
+                .unwrap()
+                .get("qualityTier")
+                .and_then(|v| v.as_str()),
+            Some("max")
+        );
+        assert_eq!(
+            snap.get("sync")
+                .unwrap()
+                .get("masterTargetLatencyMs")
+                .and_then(|v| v.as_f64()),
+            Some(208.0)
+        );
+    }
+
+    #[test]
+    fn explicit_quality_mode_sets_tier() {
+        let engine = test_engine();
+        engine
+            .connect_many(vec!["58:FC:C6:81:F0:2A".to_string()])
+            .expect("connect jbl");
+        let patch = Json::parse(r#"{"qualityMode":"standard"}"#).unwrap();
+        let dev = engine
+            .update_device_audio("58:FC:C6:81:F0:2A", &patch)
+            .expect("patch standard");
+        let audio = dev.get("audio").unwrap();
+        assert_eq!(audio.get("qualityMode").and_then(|v| v.as_str()), Some("standard"));
+        assert_eq!(audio.get("qualityTier").and_then(|v| v.as_str()), Some("standard"));
+        assert_eq!(
+            audio.get("intrinsicLatencyMs").and_then(|v| v.as_f64()),
+            Some(186.0)
+        );
+        assert_eq!(dev.get("bitrateKbps").and_then(|v| v.as_f64()), Some(328.0));
+
+        let patch = Json::parse(r#"{"qualityMode":"high"}"#).unwrap();
+        let dev = engine
+            .update_device_audio("58:FC:C6:81:F0:2A", &patch)
+            .expect("patch high");
+        let audio = dev.get("audio").unwrap();
+        assert_eq!(audio.get("qualityTier").and_then(|v| v.as_str()), Some("high"));
+        assert_eq!(
+            audio.get("intrinsicLatencyMs").and_then(|v| v.as_f64()),
+            Some(190.0)
+        );
+        assert_eq!(dev.get("bitrateKbps").and_then(|v| v.as_f64()), Some(405.0));
+    }
+
+    #[test]
+    fn drift_compensation_folds_skew_into_delays() {
+        let engine = test_engine();
+        engine
+            .connect_many(vec!["58:FC:C6:81:F0:2A".to_string()])
+            .expect("connect jbl");
+        engine.recompute_sync(true).expect("recompute");
+        let plan_applied = {
+            let snap = engine.get_snapshot().unwrap();
+            let sony = snap
+                .get("devices")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .find(|d| d.dev_id() == "7C:96:D2:4A:1B:88")
+                .unwrap()
+                .clone();
+            audio_get_f64(&sony, "appliedDelayMs")
+        };
+        assert_eq!(plan_applied, 12.0);
+
+        // Simulate 60s of clock skew against the group reference clock.
+        let mut skews = HashMap::new();
+        skews.insert("7C:96:D2:4A:1B:88".to_string(), 25.0);
+        skews.insert("40:98:AD:9E:33:12".to_string(), -15.0);
+        skews.insert("58:FC:C6:81:F0:2A".to_string(), 5.0);
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.last_tick_ms = now_ms() - 60_000;
+        }
+        engine.apply_drift_compensation(&skews, now_ms());
+
+        let snap = engine.get_snapshot().unwrap();
+        let sony = snap
+            .get("devices")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|d| d.dev_id() == "7C:96:D2:4A:1B:88")
+            .unwrap();
+        // ref = mean(25, -15, 5) = 5ppm → Sony accum = (25-5)*60000e-6 = 1.2ms.
+        // Compensated applied delay = 12 - 1.2 = 10.8ms, phase error stays 0.
+        assert_eq!(audio_get_f64(sony, "appliedDelayMs"), 10.8);
+        assert_eq!(audio_get_f64(sony, "phaseDeltaMs"), 0.0);
     }
 
     #[test]

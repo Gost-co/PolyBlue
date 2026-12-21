@@ -171,6 +171,120 @@ pub fn is_valid_codec(id: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Per-codec quality tiers
+//
+// The base `CODEC_SPECS` values model each codec's maximum-quality operating
+// point. Many codecs can trade fidelity for latency/airtime (SBC bitpool,
+// LDAC SQ/HQ/MQ bitrates, LC3 frame bitrate, AAC bitpool, aptX Adaptive
+// leg). A tier adjusts bitrate/latency/jitter/airtime relative to the spec
+// base. `standard` is the codec's default negotiation point; `max` is the
+// spec base itself (delta 0) except where noted.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct CodecTier {
+    pub mode: &'static str,
+    pub bitrate_kbps: f64,
+    pub latency_delta_ms: f64,
+    pub jitter_delta_ms: f64,
+    pub airtime_delta: f64,
+    pub note: &'static str,
+}
+
+const LC3_TIERS: &[CodecTier] = &[
+    CodecTier { mode: "standard", bitrate_kbps: 192.0, latency_delta_ms: 0.0, jitter_delta_ms: 0.0, airtime_delta: 0.0, note: "96 kbps/channel" },
+    CodecTier { mode: "high", bitrate_kbps: 256.0, latency_delta_ms: 2.0, jitter_delta_ms: 0.2, airtime_delta: 3.0, note: "128 kbps/channel" },
+    CodecTier { mode: "max", bitrate_kbps: 320.0, latency_delta_ms: 4.0, jitter_delta_ms: 0.4, airtime_delta: 6.0, note: "160 kbps/channel" },
+];
+const AAC_TIERS: &[CodecTier] = &[
+    CodecTier { mode: "standard", bitrate_kbps: 256.0, latency_delta_ms: 0.0, jitter_delta_ms: 0.0, airtime_delta: 0.0, note: "Bitpool 250" },
+    CodecTier { mode: "high", bitrate_kbps: 320.0, latency_delta_ms: 4.0, jitter_delta_ms: 0.3, airtime_delta: 3.0, note: "Bitpool 255 + afterburner" },
+];
+const SBC_TIERS: &[CodecTier] = &[
+    CodecTier { mode: "standard", bitrate_kbps: 328.0, latency_delta_ms: 0.0, jitter_delta_ms: 0.0, airtime_delta: 0.0, note: "Bitpool 51" },
+    CodecTier { mode: "high", bitrate_kbps: 405.0, latency_delta_ms: 4.0, jitter_delta_ms: 0.4, airtime_delta: 3.0, note: "Bitpool 63" },
+    CodecTier { mode: "max", bitrate_kbps: 482.0, latency_delta_ms: 8.0, jitter_delta_ms: 0.8, airtime_delta: 6.0, note: "Bitpool 75 (near SBC-HD)" },
+];
+const LDAC_TIERS: &[CodecTier] = &[
+    CodecTier { mode: "standard", bitrate_kbps: 330.0, latency_delta_ms: -8.0, jitter_delta_ms: -0.6, airtime_delta: -18.0, note: "SQ 330 kbps" },
+    CodecTier { mode: "high", bitrate_kbps: 660.0, latency_delta_ms: -3.0, jitter_delta_ms: -0.2, airtime_delta: -9.0, note: "HQ 660 kbps" },
+    CodecTier { mode: "max", bitrate_kbps: 990.0, latency_delta_ms: 0.0, jitter_delta_ms: 0.0, airtime_delta: 0.0, note: "MQ 990 kbps" },
+];
+const APTX_ADAPTIVE_TIERS: &[CodecTier] = &[
+    CodecTier { mode: "standard", bitrate_kbps: 252.0, latency_delta_ms: -8.0, jitter_delta_ms: -0.5, airtime_delta: -8.0, note: "aptX 252 kbps leg" },
+    CodecTier { mode: "high", bitrate_kbps: 420.0, latency_delta_ms: 0.0, jitter_delta_ms: 0.0, airtime_delta: 0.0, note: "aptX HD 420 kbps leg" },
+    CodecTier { mode: "max", bitrate_kbps: 576.0, latency_delta_ms: 6.0, jitter_delta_ms: 0.4, airtime_delta: 8.0, note: "aptX HD 576 kbps leg" },
+];
+
+pub const QUALITY_MODES: [&str; 4] = ["auto", "standard", "high", "max"];
+
+pub fn is_valid_quality_mode(mode: &str) -> bool {
+    QUALITY_MODES.contains(&mode)
+}
+
+pub fn codec_tiers(codec_id: &str) -> &'static [CodecTier] {
+    match codec_id {
+        "LC3" => LC3_TIERS,
+        "AAC" => AAC_TIERS,
+        "SBC" => SBC_TIERS,
+        "LDAC" => LDAC_TIERS,
+        "APTX_ADAPTIVE" => APTX_ADAPTIVE_TIERS,
+        _ => &[],
+    }
+}
+
+pub fn codec_tier(codec_id: &str, mode: &str) -> Option<&'static CodecTier> {
+    codec_tiers(codec_id).iter().find(|t| t.mode == mode)
+}
+
+/// Effective `(latencyMs, jitterMs, bitrateKbps, airtime)` for a codec at a
+/// quality mode. `auto`/unknown modes and tier-less codecs return the spec
+/// base values (the engine resolves `auto` against the group budget first).
+pub fn effective_codec_params(codec_id: &str, mode: &str) -> (f64, f64, f64, f64) {
+    let spec = codec_spec(codec_id);
+    match codec_tier(codec_id, mode) {
+        Some(t) => (
+            spec.base_latency_ms + t.latency_delta_ms,
+            (spec.typical_jitter_ms + t.jitter_delta_ms).max(0.1),
+            t.bitrate_kbps,
+            (spec.airtime_weight + t.airtime_delta).max(1.0),
+        ),
+        None => (
+            spec.base_latency_ms,
+            spec.typical_jitter_ms,
+            spec.bitrate_kbps,
+            spec.airtime_weight,
+        ),
+    }
+}
+
+/// Highest-fidelity tier whose latency still fits the group's existing sync
+/// budget — i.e. a quality upgrade that costs zero additional master
+/// latency. Returns `None` when no tier beats the standard operating point.
+pub fn best_free_tier(spec: &CodecSpec, budget_base_ms: f64, manual_offset_ms: f64) -> Option<&'static CodecTier> {
+    let mut best: Option<&CodecTier> = None;
+    for tier in codec_tiers(spec.id) {
+        let base = (spec.base_latency_ms + tier.latency_delta_ms + manual_offset_ms).max(5.0);
+        if base <= budget_base_ms + 1e-9 {
+            match best {
+                Some(b) if b.bitrate_kbps >= tier.bitrate_kbps => {}
+                _ => best = Some(tier),
+            }
+        }
+    }
+    match best {
+        Some(t) if t.mode != "standard" => Some(t),
+        _ => None,
+    }
+}
+
+/// Phase-error accumulated (ms) when a device clock skews `skew_ppm` against
+/// the reference clock over `dt_ms` — ppm is µs/s, so ms = ppm·dt·1e-6.
+pub fn drift_compensation_ms(skew_ppm: f64, ref_skew_ppm: f64, dt_ms: f64) -> f64 {
+    (skew_ppm - ref_skew_ppm) * dt_ms * 1e-6
+}
+
+// ---------------------------------------------------------------------------
 // EQ presets (shared/src/codecs.ts)
 // ---------------------------------------------------------------------------
 
@@ -525,7 +639,15 @@ impl KalmanDriftEstimator {
         let p11 = self.p11 + self.process_noise_skew * dt_sec;
 
         let y = measured_offset_ms - pred_offset;
-        let s = p00 + self.measurement_noise;
+        // Innovation gating: a measurement far outside the predicted
+        // covariance (RF glitch, buffer reset) is trusted less this step,
+        // which keeps single-sample outliers from whipping the skew state.
+        let mut r_eff = self.measurement_noise;
+        let s0 = p00 + r_eff;
+        if y.abs() > 4.0 * s0.sqrt() {
+            r_eff *= 9.0;
+        }
+        let s = p00 + r_eff;
         let k0 = p00 / s;
         let k1 = p10 / s;
 
@@ -549,7 +671,15 @@ pub fn piconet_budget(devices: &[Json]) -> (i64, i64, Option<String>) {
 
     for device in devices.iter().filter(|d| d.dev_connected()) {
         if device.audio_supports_audio() {
-            let spec = codec_spec(&audio_get_str(device, "codec"));
+            // Tier-aware accounting: a max-tier SBC/LDAC stream costs more
+            // airtime and bitrate than the spec base point.
+            let codec_id = audio_get_str(device, "codec");
+            let tier = device
+                .get("audio")
+                .and_then(|a| a.get("qualityTier"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
+            let (_lat, _jit, bitrate, airtime) = effective_codec_params(&codec_id, tier);
             let rssi = device.get("rssi").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let retransmit = if rssi < -75.0 {
                 1.3
@@ -558,8 +688,8 @@ pub fn piconet_budget(devices: &[Json]) -> (i64, i64, Option<String>) {
             } else {
                 1.0
             };
-            load_pct += spec.airtime_weight * retransmit;
-            total_bitrate += spec.bitrate_kbps;
+            load_pct += airtime * retransmit;
+            total_bitrate += bitrate;
         } else if device.get("category").and_then(|v| v.as_str()) == Some("gamepad") {
             load_pct += 6.0;
             total_bitrate += 32.0;
@@ -683,6 +813,69 @@ mod tests {
         }
         assert!(last.0.abs() < 20.0);
         assert!(last.1.abs() <= 150.0);
+    }
+
+    #[test]
+    fn quality_tiers_adjust_effective_params() {
+        let (lat, _j, br, _a) = effective_codec_params("SBC", "max");
+        assert_eq!(lat, 194.0);
+        assert_eq!(br, 482.0);
+        let (lat, _j, br, _a) = effective_codec_params("LDAC", "standard");
+        assert_eq!(lat, 188.0);
+        assert_eq!(br, 330.0);
+        let (lat, _j, br, _a) = effective_codec_params("LC3", "high");
+        assert_eq!(lat, 24.0);
+        assert_eq!(br, 256.0);
+        // Tier-less codecs and `auto` fall back to the spec base point.
+        let (lat, _j, br, _a) = effective_codec_params("APTX_HD", "max");
+        assert_eq!(lat, 162.0);
+        assert_eq!(br, 576.0);
+        let (lat, _j, br, _a) = effective_codec_params("SBC", "auto");
+        assert_eq!(lat, 186.0);
+        assert_eq!(br, 328.0);
+    }
+
+    #[test]
+    fn best_free_tier_respects_latency_budget() {
+        let sbc = codec_spec("SBC");
+        // A 196ms group budget (e.g. LDAC bottleneck) leaves room for SBC max.
+        let t = best_free_tier(sbc, 196.0, 0.0).expect("free tier");
+        assert_eq!(t.mode, "max");
+        assert_eq!(t.bitrate_kbps, 482.0);
+        // SBC alone defines the budget: any upgrade costs latency → none free.
+        assert!(best_free_tier(sbc, 186.0, 0.0).is_none());
+        let ldac = codec_spec("LDAC");
+        let t = best_free_tier(ldac, 196.0, 0.0).expect("ldac max fits own budget");
+        assert_eq!(t.mode, "max");
+        assert_eq!(t.bitrate_kbps, 990.0);
+        // A manual offset eats into the budget.
+        assert!(best_free_tier(sbc, 196.0, 20.0).is_none());
+    }
+
+    #[test]
+    fn kalman_gates_measurement_outliers() {
+        let mut k = KalmanDriftEstimator::new();
+        // Ramp the offset at 10ppm (0.01ms per 1000ms step).
+        let mut last = k.update(0.0, 0);
+        for i in 1..30 {
+            last = k.update(i as f64 * 0.01, i * 1000);
+        }
+        let (off_before, _s) = last;
+        // Wild single-sample spike (+50ms): gating should keep the offset
+        // estimate within ~2ms of the ramp instead of chasing the spike.
+        let (off_after, _s) = k.update(29.0 * 0.01 + 50.0, 30_000);
+        assert!(
+            (off_after - off_before).abs() < 2.0,
+            "outlier moved offset by {}",
+            (off_after - off_before).abs()
+        );
+    }
+
+    #[test]
+    fn drift_compensation_integrates_skew() {
+        assert!((drift_compensation_ms(20.0, 5.0, 60_000.0) - 0.9).abs() < 1e-9);
+        assert!((drift_compensation_ms(-10.0, 5.0, 60_000.0) + 0.9).abs() < 1e-9);
+        assert_eq!(drift_compensation_ms(7.0, 7.0, 60_000.0), 0.0);
     }
 
     #[test]

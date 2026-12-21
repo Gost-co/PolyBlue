@@ -3,7 +3,7 @@
 //! last-connected id list — with the same sanitizers, defaults, 160ms write
 //! coalescing, and atomic temp-file+rename writes.
 
-use crate::domain::{eq_preset, is_valid_codec, js_round, new_group_id, now_ms};
+use crate::domain::{eq_preset, is_valid_codec, is_valid_quality_mode, js_round, new_group_id, now_ms};
 use crate::json::Json;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -216,6 +216,11 @@ fn sanitize_device_prefs(raw: Option<&Json>) -> Json {
         if let Some(codec) = str_field(value, "codec") {
             if is_valid_codec(&codec) {
                 pref.obj_set("codec", Json::str(codec));
+            }
+        }
+        if let Some(qm) = str_field(value, "qualityMode") {
+            if is_valid_quality_mode(&qm) {
+                pref.obj_set("qualityMode", Json::str(qm));
             }
         }
         if let Some(eq) = sanitize_equalizer_bands(value.get("eq")) {
@@ -766,7 +771,7 @@ mod tests {
     #[test]
     fn sanitize_prefs_and_settings() {
         let raw = Json::parse(
-            r#"{"AA:BB:CC:DD:EE:FF":{"alias":"  Desk cans ","favorite":true,"volume":101.6,"routing":"left","codec":"NOPE","proximity":{"enabled":true,"autoConnectRssi":-120,"autoDisconnectRssi":-10}},"empty":{}}"#,
+            r#"{"AA:BB:CC:DD:EE:FF":{"alias":"  Desk cans ","favorite":true,"volume":101.6,"routing":"left","codec":"NOPE","qualityMode":"high","proximity":{"enabled":true,"autoConnectRssi":-120,"autoDisconnectRssi":-10}},"empty":{},"CC:DD:EE:FF:00:11":{"qualityMode":"ludicrous-max"}}"#,
         )
         .unwrap();
         let prefs = sanitize_device_prefs(Some(&raw));
@@ -774,6 +779,8 @@ mod tests {
         assert_eq!(p.get("alias").and_then(|v| v.as_str()), Some("Desk cans"));
         assert_eq!(p.get("volume").and_then(|v| v.as_f64()), Some(100.0));
         assert!(p.get("codec").is_none());
+        assert_eq!(p.get("qualityMode").and_then(|v| v.as_str()), Some("high"));
+        assert!(prefs.get("CC:DD:EE:FF:00:11").is_none());
         let prox = p.get("proximity").unwrap();
         assert_eq!(prox.get("autoConnectRssi").and_then(|v| v.as_f64()), Some(-90.0));
         assert_eq!(prox.get("autoDisconnectRssi").and_then(|v| v.as_f64()), Some(-55.0));

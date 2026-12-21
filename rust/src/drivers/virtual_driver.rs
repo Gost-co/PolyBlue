@@ -7,8 +7,9 @@
 use super::detector::virtual_platform;
 use super::{adapter_info, upsert_device, BluetoothDriver, PhaseCallback};
 use crate::domain::{
-    audio_state, clamp, codec_spec, estimate_distance_meters, flat_eq, js_round, lookup_vendor,
-    normalize_mac, now_ms, proximity_state, rand_f64, round2_display, DeviceExt,
+    audio_state, clamp, codec_spec, effective_codec_params, estimate_distance_meters, flat_eq,
+    js_round, lookup_vendor, normalize_mac, now_ms, proximity_state, rand_f64, round2_display,
+    DeviceExt,
 };
 use crate::json::Json;
 use std::collections::HashMap;
@@ -685,7 +686,13 @@ impl BluetoothDriver for VirtualDriver {
                 .and_then(|v| v.as_str())
                 .unwrap_or("SBC")
                 .to_string();
-            let spec = codec_spec(&codec);
+            let tier_mode = dev
+                .get("audio")
+                .and_then(|a| a.get("qualityTier"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let (_lat, tier_jitter, tier_bitrate, _air) =
+                effective_codec_params(&codec, tier_mode.as_deref().unwrap_or("auto"));
             let supports_audio = dev.audio_supports_audio();
             let rssi = dev.get("rssi").and_then(|v| v.as_f64()).unwrap_or(-60.0);
 
@@ -698,9 +705,9 @@ impl BluetoothDriver for VirtualDriver {
                 entries.retain(|(k, _)| k != "lastError");
             }
             dev.obj_set("connectedAt", Json::Num(now_ms() as f64));
-            dev.obj_set("bitrateKbps", Json::Num(if supports_audio { spec.bitrate_kbps } else { 16.0 }));
+            dev.obj_set("bitrateKbps", Json::Num(if supports_audio { tier_bitrate } else { 16.0 }));
             dev.obj_set("linkQuality", Json::Num(clamp(js_round((rssi + 100.0) * 1.8), 76.0, 99.0)));
-            dev.obj_set("jitterMs", Json::Num(if supports_audio { spec.typical_jitter_ms } else { 1.1 }));
+            dev.obj_set("jitterMs", Json::Num(if supports_audio { tier_jitter } else { 1.1 }));
             dev.obj_set("packetLossPct", Json::Num(0.06));
             dev.clone()
         };
@@ -762,17 +769,60 @@ impl BluetoothDriver for VirtualDriver {
         if !state.devices[idx].audio_supports_audio() {
             return Ok(());
         }
-        let spec = codec_spec(codec);
+        // Respect the device's current quality tier when re-negotiating.
+        let tier_mode = state.devices[idx]
+            .get("audio")
+            .and_then(|a| a.get("qualityTier"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let (latency, jitter, bitrate, _air) =
+            effective_codec_params(codec, tier_mode.as_deref().unwrap_or("auto"));
         let connected = state.devices[idx].dev_connected();
         crate::domain::audio_set(&mut state.devices[idx], "codec", Json::str(codec));
         crate::domain::audio_set(
             &mut state.devices[idx],
             "intrinsicLatencyMs",
-            Json::Num(spec.base_latency_ms),
+            Json::Num(latency),
         );
         if connected {
-            state.devices[idx].obj_set("bitrateKbps", Json::Num(spec.bitrate_kbps));
-            state.devices[idx].obj_set("jitterMs", Json::Num(spec.typical_jitter_ms));
+            state.devices[idx].obj_set("bitrateKbps", Json::Num(bitrate));
+            state.devices[idx].obj_set("jitterMs", Json::Num(jitter));
+        }
+        Ok(())
+    }
+
+    fn set_device_codec_quality(
+        &self,
+        device_id: &str,
+        codec: &str,
+        quality_mode: &str,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let Some(idx) = Self::resolve_idx(&state, device_id) else {
+            return Ok(());
+        };
+        if !state.devices[idx].audio_supports_audio() {
+            return Ok(());
+        }
+        let (latency, jitter, bitrate, _air) = effective_codec_params(codec, quality_mode);
+        crate::domain::audio_set(
+            &mut state.devices[idx],
+            "codec",
+            Json::str(codec),
+        );
+        crate::domain::audio_set(
+            &mut state.devices[idx],
+            "qualityTier",
+            Json::str(quality_mode),
+        );
+        crate::domain::audio_set(
+            &mut state.devices[idx],
+            "intrinsicLatencyMs",
+            Json::Num(latency),
+        );
+        if state.devices[idx].dev_connected() {
+            state.devices[idx].obj_set("bitrateKbps", Json::Num(bitrate));
+            state.devices[idx].obj_set("jitterMs", Json::Num(jitter));
         }
         Ok(())
     }
@@ -830,10 +880,16 @@ impl BluetoothDriver for VirtualDriver {
                     .and_then(|v| v.as_str())
                     .unwrap_or("SBC")
                     .to_string();
-                let spec = codec_spec(&codec);
+                let tier_mode = dev
+                    .get("audio")
+                    .and_then(|a| a.get("qualityTier"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let (_lat, tier_jitter, _br, _air) =
+                    effective_codec_params(&codec, tier_mode.as_deref().unwrap_or("auto"));
                 let supports_audio = dev.audio_supports_audio();
                 let jitter_noise = (rand_f64() - 0.5) * 0.8;
-                let jitter_base = if supports_audio { spec.typical_jitter_ms } else { 1.0 };
+                let jitter_base = if supports_audio { tier_jitter } else { 1.0 };
                 let jitter = round2_display((jitter_base + jitter_noise).max(0.4));
                 dev.obj_set("jitterMs", Json::Num(jitter));
                 dev.obj_set(

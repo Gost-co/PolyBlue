@@ -37,6 +37,19 @@ pub trait BluetoothDriver: Send + Sync {
 
     fn set_device_volume(&self, device_id: &str, volume: f64, muted: bool) -> Result<(), String>;
     fn set_device_codec(&self, device_id: &str, codec: &str) -> Result<(), String>;
+
+    /// Applies a codec quality-tier change (bitpool / LDAC bitrate mode…)
+    /// on top of an already-negotiated codec. Default: no-op — stacks that
+    /// negotiate their own parameters (Windows/macOS) simply record the
+    /// tier in engine state.
+    fn set_device_codec_quality(
+        &self,
+        _device_id: &str,
+        _codec: &str,
+        _quality_mode: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn apply_sync_delays(
         &self,
         delays_ms: &[(String, f64)],

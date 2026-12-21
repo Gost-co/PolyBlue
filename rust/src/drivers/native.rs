@@ -9,8 +9,8 @@ use super::{
     is_audio_category, run_command, spawn_detached, upsert_device, BluetoothDriver, PhaseCallback,
 };
 use crate::domain::{
-    audio_state, clamp, codec_spec, estimate_distance_meters, is_valid_mac, js_round, lookup_vendor,
-    normalize_mac, now_ms, proximity_state, stable_angle, DeviceExt,
+    audio_state, clamp, codec_spec, effective_codec_params, estimate_distance_meters, is_valid_mac,
+    js_round, lookup_vendor, normalize_mac, now_ms, proximity_state, stable_angle, DeviceExt,
 };
 use crate::json::Json;
 use std::process::Child;
@@ -695,6 +695,41 @@ impl BluetoothDriver for LinuxDriver {
         if let Some(profile) = profile {
             let card = format!("bluez_card.{}", mac.replace(':', "_"));
             let _ = run_command("pactl", &["set-card-profile", &card, profile], 4000);
+        }
+        Ok(())
+    }
+
+    fn set_device_codec_quality(
+        &self,
+        device_id: &str,
+        codec: &str,
+        quality_mode: &str,
+    ) -> Result<(), String> {
+        let mac = normalize_mac(device_id);
+        let (latency, _jitter, _bitrate, _air) = effective_codec_params(codec, quality_mode);
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(dev) = st.devices.iter_mut().find(|d| d.dev_id() == mac) {
+                crate::domain::audio_set(dev, "qualityTier", Json::str(quality_mode));
+                crate::domain::audio_set(dev, "intrinsicLatencyMs", Json::Num(latency));
+            }
+        }
+        // Best-effort runtime tuning where the stack exposes bluez5
+        // properties (PipeWire/WirePlumber via pw-cli). Where properties
+        // are negotiated only at profile-select time, the recorded tier
+        // above still drives engine accounting and applies on reconnect.
+        let props: &[(&str, &str)] = match (codec, quality_mode) {
+            ("SBC", "standard") => &[("bluez5.a2dp.sbc.bitpool", "51")],
+            ("SBC", "high") => &[("bluez5.a2dp.sbc.bitpool", "63")],
+            ("SBC", "max") => &[("bluez5.a2dp.sbc.bitpool", "75")],
+            ("LDAC", "standard") => &[("bluez5.a2dp.ldac.abr", "false"), ("bluez5.a2dp.ldac.hq", "false")],
+            ("LDAC", "high") => &[("bluez5.a2dp.ldac.abr", "true")],
+            ("LDAC", "max") => &[("bluez5.a2dp.ldac.abr", "false"), ("bluez5.a2dp.ldac.hq", "true")],
+            ("AAC", "high") => &[("bluez5.a2dp.aac.afterburner", "true")],
+            _ => &[],
+        };
+        for (key, value) in props {
+            let _ = run_command("pw-cli", &["set-property", "bluez5", key, value], 1500);
         }
         Ok(())
     }

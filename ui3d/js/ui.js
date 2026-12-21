@@ -463,6 +463,15 @@ export class UIPanels {
         <select data-f="codec">${codecOptions.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>
       </div>
       <div class="field">
+        <label>Transfer quality</label>
+        <select data-f="qualityMode">
+          <option value="auto">Auto — best fidelity that fits the sync budget</option>
+          <option value="standard">Standard</option>
+          <option value="high">High</option>
+          <option value="max">Maximum</option>
+        </select>
+      </div>
+      <div class="field">
         <label>Channel routing</label>
         <select data-f="routing">${ROUTINGS.map((r) => `<option value="${r}">${r}</option>`).join("")}</select>
       </div>
@@ -502,7 +511,7 @@ export class UIPanels {
     refs.btnPair = body.querySelector('[data-a="pair"]');
     refs.btnFav = body.querySelector('[data-a="fav"]');
     refs.btnForget = body.querySelector('[data-a="forget"]');
-    for (const f of ["alias", "volume", "muted", "manualOffsetMs", "codec", "routing", "eqPreset",
+    for (const f of ["alias", "volume", "muted", "manualOffsetMs", "codec", "qualityMode", "routing", "eqPreset",
       "bassDb", "midDb", "trebleDb", "proxEnabled", "autoConnectRssi", "autoDisconnectRssi", "proxReconnect"]) {
       refs[f] = q(f);
     }
@@ -514,7 +523,10 @@ export class UIPanels {
     const id = dev.id;
     const patchDev = (p) => this.client.patchDevice(id, p).catch((e) => this.toast(e.message, "error"));
     const patchDebounced = debounce(patchDev, 220);
-    const audioPatch = (p) => patchDebounced({ audio: p });
+    // The daemon's device PATCH contract is FLAT keys (volume, codec, eq…)
+    // — see connection-manager updateDeviceAudio. Nesting under `audio`
+    // would be silently ignored.
+    const audioPatch = (p) => patchDebounced(p);
 
     if (refs.alias) {
       refs.alias.addEventListener("input", debounce((e) => patchDev({ alias: e.target.value.trim() }), 450));
@@ -531,10 +543,10 @@ export class UIPanels {
     };
     slider(refs.volume, refs.o_volume, (v) => `${fmtInt(v)}%`, (v) => audioPatch({ volume: v }));
     slider(refs.manualOffsetMs, refs.o_manualOffsetMs, (v) => `${fmt1(v)} ms`, (v) => audioPatch({ manualOffsetMs: v }));
-    const eqPatch = () => patchDebounced({ audio: { eq: {
+    const eqPatch = () => patchDebounced({ eq: {
       preset: "custom",
       bassDb: parseFloat(refs.bassDb.value), midDb: parseFloat(refs.midDb.value), trebleDb: parseFloat(refs.trebleDb.value),
-    } } });
+    } });
     slider(refs.bassDb, refs.o_bassDb, (v) => `${fmt1(v)} dB`, eqPatch);
     slider(refs.midDb, refs.o_midDb, (v) => `${fmt1(v)} dB`, eqPatch);
     slider(refs.trebleDb, refs.o_trebleDb, (v) => `${fmt1(v)} dB`, eqPatch);
@@ -552,11 +564,15 @@ export class UIPanels {
 
     if (refs.muted) refs.muted.addEventListener("change", (e) => audioPatch({ muted: e.target.checked }));
     if (refs.codec) refs.codec.addEventListener("change", (e) => this.act(
-      this.client.patchDevice(id, { audio: { codec: e.target.value } }),
+      this.client.patchDevice(id, { codec: e.target.value }),
       (r) => `Codec → ${r.audio?.codec} (intrinsic ${fmt1(r.audio?.intrinsicLatencyMs)} ms)`
     ));
     if (refs.routing) refs.routing.addEventListener("change", (e) => audioPatch({ routing: e.target.value }));
-    if (refs.eqPreset) refs.eqPreset.addEventListener("change", (e) => patchDev({ audio: { eq: { preset: e.target.value } } }));
+    if (refs.qualityMode) refs.qualityMode.addEventListener("change", (e) => this.act(
+      this.client.patchDevice(id, { qualityMode: e.target.value }),
+      (r) => `Quality → ${r.audio?.qualityTier || e.target.value} · ${fmtInt(r.bitrateKbps)} kbps (intrinsic ${fmt1(r.audio?.intrinsicLatencyMs)} ms)`
+    ));
+    if (refs.eqPreset) refs.eqPreset.addEventListener("change", (e) => patchDev({ eq: { preset: e.target.value } }));
 
     refs.btnConnect.addEventListener("click", async () => {
       const d = this.client.state.devices.find((x) => x.id === id);
@@ -584,6 +600,7 @@ export class UIPanels {
 
     // seed select values
     if (refs.codec) refs.codec.value = audio.codec || refs.codec.value;
+    if (refs.qualityMode) refs.qualityMode.value = audio.qualityMode || "auto";
     if (refs.routing) refs.routing.value = audio.routing || "stereo";
     if (refs.eqPreset) refs.eqPreset.value = eq.preset || "flat";
   }
@@ -607,6 +624,8 @@ export class UIPanels {
       ["Battery", typeof dev.batteryLevel === "number" ? `${fmtInt(dev.batteryLevel)}%` : "—"],
       ...(isAudio ? [
         ["Codec", audio.codec || "—"],
+        ["Quality tier", audio.qualityTier || audio.qualityMode || "auto"],
+        ["Bitrate", typeof dev.bitrateKbps === "number" && dev.connected ? `${fmtInt(dev.bitrateKbps)} kbps` : "—"],
         ["Applied delay", dev.connected ? `+${fmt1(audio.appliedDelayMs)} ms` : "—"],
         ["Phase Δ", dev.connected ? `${fmt1(audio.phaseDeltaMs)} ms` : "—"],
         ["Clock drift", dev.connected ? `${fmt1(audio.clockDriftPpm)} ppm` : "—"],
@@ -633,6 +652,7 @@ export class UIPanels {
       if (r.muted && document.activeElement !== r.muted) r.muted.checked = !!audio.muted;
       this.touchSlider(r.manualOffsetMs, audio.manualOffsetMs ?? 0, r.o_manualOffsetMs, (v) => `${fmt1(v)} ms`);
       if (r.codec && document.activeElement !== r.codec) r.codec.value = audio.codec || r.codec.value;
+      if (r.qualityMode && document.activeElement !== r.qualityMode) r.qualityMode.value = audio.qualityMode || "auto";
       if (r.routing && document.activeElement !== r.routing) r.routing.value = audio.routing || "stereo";
       const eq = audio.eq || {};
       if (r.eqPreset && document.activeElement !== r.eqPreset) r.eqPreset.value = eq.preset || "flat";
