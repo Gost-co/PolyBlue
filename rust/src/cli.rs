@@ -21,6 +21,9 @@ Usage:
   polyblue sync stability                Rolling phase/jitter/loss/confidence analytics
   polyblue metrics                       Show daemon request counters & uptime
   polyblue security                      Show daemon security posture & recommendations
+  polyblue drift                         Per-device clock drift & 10-min prediction
+  polyblue audit [limit]                 Recent security audit events
+  polyblue info                          Daemon version, feature flags & limits
   polyblue group list                    List saved multi-device scenes
   polyblue group run <group-id>          Launch all devices in a group simultaneously
   polyblue doctor                        Display OS stack diagnostics & LAN remote URLs
@@ -352,6 +355,126 @@ fn inspect_tools(tools: &Json) -> String {
 
 fn dispatch(cmd: &str, args: &[String], client: &Client) -> Result<i32, String> {
     match cmd {
+        "drift" => {
+            let s = client.request("GET", "/api/sync/drift", None)?;
+            println!(
+                "Reference skew {} ppm · worst predicted drift {} ms over {} min",
+                jnum(s.get("referenceSkewPpm"), "0"),
+                jnum(s.get("worstPredictedDriftMs"), "0"),
+                jnum(s.get("horizonMin"), "10")
+            );
+            if let Some(devs) = s.get("devices").and_then(|v| v.as_arr()) {
+                if devs.is_empty() {
+                    println!("(no connected audio devices)");
+                }
+                for d in devs {
+                    let stale = if d
+                        .get("calibrationStale")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        " [calibration stale]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "• {} ({}) — skew vs ref {} ppm · predicted {} ms/10m · compensated {} ms{}",
+                        jval(d.get("name")),
+                        jval(d.get("codec")),
+                        jnum(d.get("skewVsRefPpm"), "0"),
+                        jnum(d.get("predictedDrift10mMs"), "0"),
+                        jnum(d.get("compensatedMs"), "0"),
+                        stale
+                    );
+                }
+            }
+            Ok(0)
+        }
+        "audit" => {
+            let limit = args
+                .get(1)
+                .and_then(|a| a.parse::<usize>().ok())
+                .unwrap_or(25)
+                .clamp(1, 256);
+            let s = client.request("GET", &format!("/api/audit?limit={limit}"), None)?;
+            println!(
+                "Security audit — {} shown of {} recorded (capacity {})",
+                jnum(s.get("count"), "0"),
+                jnum(s.get("totalRecorded"), "0"),
+                jnum(s.get("capacity"), "256")
+            );
+            if let Some(events) = s.get("events").and_then(|v| v.as_arr()) {
+                if events.is_empty() {
+                    println!("(no security events recorded)");
+                }
+                for e in events {
+                    println!(
+                        "• [{}] {} {} — {}",
+                        jnum(e.get("tsMs"), "0"),
+                        jval(e.get("type")),
+                        jval(e.get("ip")),
+                        jval(e.get("detail"))
+                    );
+                }
+            }
+            Ok(0)
+        }
+        "info" => {
+            let s = client.request("GET", "/api/capabilities", None)?;
+            println!(
+                "PolyBlue {} · driver {}",
+                jval(s.get("version")),
+                jval(s.get("driver"))
+            );
+            let names = [
+                "syncAnalysis",
+                "syncOptimize",
+                "syncStability",
+                "syncDriftReport",
+                "driftPrediction",
+                "calibrationFreshness",
+                "autoSafetyGovernor",
+                "autoCalibrateOnConnect",
+                "rfLab",
+                "manualDevices",
+                "latencyCalibration",
+                "metrics",
+                "routeLatency",
+                "securityPosture",
+                "securityAudit",
+                "capabilities",
+                "tokenAuth",
+                "rateLimiting",
+                "hostAllowlist",
+                "csrfGuard",
+                "contentSecurityPolicy",
+                "strongEtags",
+                "gzipStatic",
+                "requestIds",
+                "websocket",
+            ];
+            for n in names {
+                let on = s
+                    .get("features")
+                    .and_then(|f| f.get(n))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                println!("• {:<24} {}", n, if on { "ON" } else { "OFF" });
+            }
+            if let Some(l) = s.get("limits") {
+                println!(
+                    "Limits: body {} B · headers {} · rate {}/min · lockout {} fails/{}s · audit {} events · calibrations stale after {}s",
+                    jnum(l.get("maxBodyBytes"), "?"),
+                    jnum(l.get("maxHeaders"), "?"),
+                    jnum(l.get("rateLimitPerMinute"), "?"),
+                    jnum(l.get("authLockoutThreshold"), "?"),
+                    jnum(l.get("authLockoutSeconds"), "?"),
+                    jnum(l.get("auditCapacity"), "?"),
+                    jnum(l.get("calibrationStaleAfterSec"), "?")
+                );
+            }
+            Ok(0)
+        }
         "security" => {
             let s = client.request("GET", "/api/security", None)?;
             let on_off = |v: Option<&Json>| {

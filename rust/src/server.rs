@@ -6,7 +6,7 @@
 use crate::domain::now_ms;
 use crate::engine::Engine;
 use crate::json::Json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,13 @@ static API_TOKEN: OnceLock<String> = OnceLock::new();
 /// Extra allowed Host names (`POLYBLUE_ALLOWED_HOSTS`, comma-separated).
 static ALLOWED_HOSTS: OnceLock<Vec<String>> = OnceLock::new();
 static METRICS_AUTH_FAILURES: AtomicU64 = AtomicU64::new(0);
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic per-process request sequence (1.3) surfaced as
+/// `X-Request-Id: pb-<n>` on every response for traceable debugging.
+fn next_request_id() -> u64 {
+    REQUEST_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
 static METRICS_RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
 
 /// Per-IP abuse limiter for non-loopback API/WS traffic: a 60s request
@@ -128,6 +135,161 @@ fn rate_limiter() -> &'static Mutex<IpRateLimiter> {
     LIMITER.get_or_init(|| Mutex::new(IpRateLimiter::new()))
 }
 static LAST_AUTH_AUDIT_MS: AtomicI64 = AtomicI64::new(0);
+
+// ---------------------------------------------------------------------------
+// Security audit trail (1.3): bounded in-memory ring of security-relevant
+// daemon events (auth failures, lockouts, Host/CSRF blocks, LAN-gate
+// rejects), exposed read-only at GET /api/audit.
+// ---------------------------------------------------------------------------
+
+struct AuditEvent {
+    ts_ms: i64,
+    kind: String,
+    ip: String,
+    detail: String,
+}
+
+const AUDIT_CAPACITY: usize = 256;
+
+fn audit_ring() -> &'static Mutex<VecDeque<AuditEvent>> {
+    static RING: OnceLock<Mutex<VecDeque<AuditEvent>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn record_audit(kind: &str, ip: IpAddr, detail: &str) {
+    let mut ring = audit_ring().lock().unwrap();
+    if ring.len() >= AUDIT_CAPACITY {
+        ring.pop_front();
+    }
+    ring.push_back(AuditEvent {
+        ts_ms: now_ms(),
+        kind: kind.to_string(),
+        ip: ip.to_string(),
+        detail: detail.to_string(),
+    });
+}
+
+fn audit_count() -> usize {
+    audit_ring().lock().unwrap().len()
+}
+
+/// Snapshot of the newest `limit` audit events (oldest first).
+fn audit_snapshot(limit: usize) -> Json {
+    let ring = audit_ring().lock().unwrap();
+    let total = ring.len();
+    let skip = total.saturating_sub(limit.max(1));
+    let events: Vec<Json> = ring
+        .iter()
+        .skip(skip)
+        .map(|e| {
+            let mut o = Json::new_obj();
+            o.obj_set("tsMs", Json::Num(e.ts_ms as f64));
+            o.obj_set("type", Json::str(&e.kind));
+            o.obj_set("ip", Json::str(&e.ip));
+            o.obj_set("detail", Json::str(&e.detail));
+            o
+        })
+        .collect();
+    let mut out = Json::new_obj();
+    out.obj_set("ok", Json::Bool(true));
+    out.obj_set("count", Json::Num(events.len() as f64));
+    out.obj_set("totalRecorded", Json::Num(total as f64));
+    out.obj_set("capacity", Json::Num(AUDIT_CAPACITY as f64));
+    out.obj_set("events", Json::Arr(events));
+    out
+}
+
+/// Reads one percent-decoded parameter from the raw query string.
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let mut it = pair.splitn(2, '=');
+        if it.next() == Some(name) {
+            it.next().map(percent_decode)
+        } else {
+            None
+        }
+    })
+}
+
+/// Machine-readable daemon capabilities (1.3): version, active driver,
+/// feature flags, enforced limits, and the endpoint inventory — so UIs
+/// and scripts can adapt without probing.
+fn build_capabilities(driver: &str) -> Json {
+    let mut o = Json::new_obj();
+    o.obj_set("ok", Json::Bool(true));
+    o.obj_set("version", Json::str(env!("CARGO_PKG_VERSION")));
+    o.obj_set("driver", Json::str(driver));
+
+    let mut f = Json::new_obj();
+    for (k, v) in [
+        ("syncAnalysis", true),
+        ("syncOptimize", true),
+        ("syncStability", true),
+        ("syncDriftReport", true),
+        ("driftPrediction", true),
+        ("calibrationFreshness", true),
+        ("autoSafetyGovernor", true),
+        ("autoCalibrateOnConnect", true),
+        ("rfLab", true),
+        ("manualDevices", true),
+        ("latencyCalibration", true),
+        ("metrics", true),
+        ("routeLatency", true),
+        ("securityPosture", true),
+        ("securityAudit", true),
+        ("capabilities", true),
+        ("tokenAuth", token_required()),
+        ("rateLimiting", true),
+        ("hostAllowlist", true),
+        ("csrfGuard", true),
+        ("contentSecurityPolicy", true),
+        ("strongEtags", true),
+        ("gzipStatic", true),
+        ("requestIds", true),
+        ("websocket", true),
+    ] {
+        f.obj_set(k, Json::Bool(v));
+    }
+    o.obj_set("features", f);
+
+    let mut limits = Json::new_obj();
+    limits.obj_set("maxBodyBytes", Json::Num(BODY_LIMIT as f64));
+    limits.obj_set("maxHeaders", Json::Num(64.0));
+    limits.obj_set("rateLimitPerMinute", Json::Num(600.0));
+    limits.obj_set("authLockoutThreshold", Json::Num(10.0));
+    limits.obj_set("authLockoutSeconds", Json::Num(120.0));
+    limits.obj_set("auditCapacity", Json::Num(AUDIT_CAPACITY as f64));
+    limits.obj_set("stabilitySamples", Json::Num(180.0));
+    limits.obj_set("calibrationStaleAfterSec", Json::Num(1800.0));
+    o.obj_set("limits", limits);
+
+    let endpoints = [
+        "GET /api/health",
+        "GET /api/state",
+        "GET /api/metrics",
+        "GET /api/security",
+        "GET /api/audit",
+        "GET /api/capabilities",
+        "GET /api/sync/analysis",
+        "GET /api/sync/stability",
+        "GET /api/sync/drift",
+        "POST /api/sync/optimize",
+        "POST /api/sync/auto-align",
+        "PATCH /api/sync",
+        "POST /api/lab/interference",
+        "POST /api/devices",
+        "POST /api/devices/:id/calibrate",
+        "POST /api/devices/connect-multi",
+        "POST /api/devices/disconnect-multi",
+        "PATCH /api/devices/:id",
+        "WS /ws",
+    ];
+    o.obj_set(
+        "endpoints",
+        Json::Arr(endpoints.iter().copied().map(Json::str).collect()),
+    );
+    o
+}
 
 fn expected_token() -> &'static str {
     API_TOKEN.get().map(|s| s.as_str()).unwrap_or("")
@@ -245,6 +407,7 @@ fn csrf_blocked(req: &Request, allowed_origin: Option<&str>, token_valid: bool) 
 /// Audit-logs rejected token attempts to the engine log (throttled to one
 /// entry per minute so scanners can't flood subscribers).
 fn audit_auth_failure(engine: &Engine, remote: &SocketAddr) {
+    record_audit("auth_failed", remote.ip(), "rejected or missing API token");
     let now = now_ms();
     rate_limiter()
         .lock()
@@ -845,6 +1008,7 @@ fn handle_connection(
         // configured POLYBLUE_ALLOWED_HOSTS entry).
         if (req.path.starts_with("/api") || req.path == "/ws") && !host_allowed(&host_hdr) {
             METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
+            record_audit("host_blocked", req.remote.ip(), &format!("Host: {host_hdr}"));
             let resp = Response::error(403, "Host not allowed");
             let _ = write_response(&mut writer, &req, resp, None, true);
             break;
@@ -855,6 +1019,11 @@ fn handle_connection(
             let token_valid = token_required() && token_ok(request_token(&req).as_deref(), expected_token());
             if csrf_blocked(&req, allowed_origin.as_deref(), token_valid) {
                 METRICS_AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
+                record_audit(
+                    "csrf_blocked",
+                    req.remote.ip(),
+                    &format!("{} {}", req.method, req.path),
+                );
                 let resp = Response::error(403, "Cross-origin request blocked");
                 let _ = write_response(&mut writer, &req, resp, None, true);
                 break;
@@ -872,6 +1041,11 @@ fn handle_connection(
                 } else {
                     "Rate limit exceeded"
                 };
+                record_audit(
+                    if status == 403 { "auth_lockout" } else { "rate_limited" },
+                    req.remote.ip(),
+                    msg,
+                );
                 let resp = Response::error(status, msg);
                 let _ = write_response(&mut writer, &req, resp, None, true);
                 break;
@@ -912,6 +1086,11 @@ fn handle_connection(
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         if !lan_enabled && !is_loopback_remote(&req.remote) {
+            record_audit(
+                "lan_blocked",
+                req.remote.ip(),
+                &format!("{} {}", req.method, req.path),
+            );
             let resp = Response::error(403, "LAN Companion Remote is disabled in PolyBlue Settings.");
             let _ = write_response(&mut writer, &req, resp, allowed_origin.as_deref(), true);
             break;
@@ -993,6 +1172,7 @@ fn write_response_with_len(
     head.push_str("Referrer-Policy: no-referrer\r\n");
     head.push_str("X-Frame-Options: DENY\r\n");
     head.push_str("Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(self)\r\n");
+    head.push_str(&format!("X-Request-Id: pb-{}\r\n", next_request_id()));
     if req.path.starts_with("/api") {
         head.push_str("Cache-Control: no-store\r\n");
     }
@@ -1214,11 +1394,26 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
                     .blocked_count(now_ms()) as f64,
             ),
         );
+        o.obj_set("auditEvents", Json::Num(audit_count() as f64));
         o.obj_set(
             "recommendations",
             Json::Arr(recommendations.iter().map(|r| Json::str(r)).collect()),
         );
         return Response::json(200, &o);
+    }
+    if segments == ["api", "audit"] && method == "GET" {
+        let limit = query_param(&req.query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100)
+            .clamp(1, AUDIT_CAPACITY);
+        return Response::json(200, &audit_snapshot(limit));
+    }
+    if segments == ["api", "capabilities"] && method == "GET" {
+        let driver = engine
+            .health_fast()
+            .map(|h| h.0)
+            .unwrap_or_default();
+        return Response::json(200, &build_capabilities(&driver));
     }
     if segments == ["api", "state"] && (method == "GET" || method == "HEAD") {
         return match engine.snapshot_string() {
@@ -1367,6 +1562,9 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
     }
     if segments == ["api", "sync", "analysis"] && method == "GET" {
         return Response::json(200, &engine.sync_analysis());
+    }
+    if segments == ["api", "sync", "drift"] && method == "GET" {
+        return Response::json(200, &engine.drift_report());
     }
     if segments == ["api", "sync", "stability"] && method == "GET" {
         return Response::json(200, &engine.sync_stability());
@@ -2418,5 +2616,72 @@ mod tests {
         assert_eq!(percent_decode("a+b"), "a+b");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%41%42"), "AB");
+    }
+
+    #[test]
+    fn security_audit_ring_capabilities_and_request_ids() {
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        record_audit("auth_failed", ip, "unit-marker-1");
+        record_audit("host_blocked", ip, "unit-marker-2");
+        record_audit("csrf_blocked", ip, "unit-marker-3");
+        let snap = audit_snapshot(10);
+        assert_eq!(snap.get("ok").and_then(|v| v.as_bool()), Some(true));
+        let events = snap.get("events").and_then(|v| v.as_arr()).expect("events");
+        assert!(events.len() >= 3);
+        let details: Vec<String> = events
+            .iter()
+            .filter_map(|e| e.get("detail").and_then(|v| v.as_str()))
+            .map(|s| s.to_string())
+            .collect();
+        for m in ["unit-marker-1", "unit-marker-2", "unit-marker-3"] {
+            assert!(details.iter().any(|d| d == m), "missing {m}");
+        }
+        // Oldest-first ordering within the snapshot window.
+        let pos = |m: &str| details.iter().position(|d| d == m).unwrap();
+        assert!(pos("unit-marker-1") < pos("unit-marker-3"));
+
+        // Ring is bounded: flooding keeps exactly AUDIT_CAPACITY entries.
+        for i in 0..(AUDIT_CAPACITY + 10) {
+            record_audit("rate_limited", ip, &format!("flood-{i}"));
+        }
+        assert_eq!(audit_count(), AUDIT_CAPACITY);
+
+        // Query param parsing.
+        assert_eq!(query_param("limit=25", "limit").as_deref(), Some("25"));
+        assert_eq!(query_param("a=1&limit=7&b=2", "limit").as_deref(), Some("7"));
+        assert_eq!(query_param("a=1", "limit"), None);
+
+        // Capabilities payload.
+        let caps = build_capabilities("virtual");
+        assert!(!caps
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty());
+        let feats = caps.get("features").expect("features");
+        assert_eq!(
+            feats.get("syncDriftReport").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            caps.get("limits")
+                .and_then(|l| l.get("maxBodyBytes"))
+                .and_then(|v| v.as_f64()),
+            Some(BODY_LIMIT as f64)
+        );
+        let eps: Vec<String> = caps
+            .get("endpoints")
+            .and_then(|v| v.as_arr())
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(eps.iter().any(|e| e == "GET /api/audit"));
+        assert!(eps.iter().any(|e| e == "GET /api/sync/drift"));
+
+        // Request IDs are monotonically increasing.
+        let a = next_request_id();
+        let b = next_request_id();
+        assert!(b > a);
     }
 }

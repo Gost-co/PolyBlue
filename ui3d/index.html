@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>PolyBlue 3D — Simultaneous Multi-Device Bluetooth Sync Engine</title>
 <meta name="description" content="PolyBlue 3D command center: connect many Bluetooth devices at once and lock them to 0.0 ms phase difference." />
+<meta name="theme-color" content="#050b14" />
+<link rel="manifest" href="./manifest.webmanifest" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='6' fill='%2338bdf8'/%3E%3Ccircle cx='16' cy='16' r='12' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Ccircle cx='28' cy='16' r='3' fill='%2334d399'/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="./css/app.css" />
 <script type="importmap">
@@ -91,6 +93,8 @@
     <button id="btnAlign" class="btn btn-emerald btn-block">⌖ Auto-Align All Outputs</button>
     <button id="btnOptimize" class="btn btn-ghost btn-block">✦ Optimize Sync (calibrate + safety + align)</button>
     <canvas id="syncSpark" width="264" height="44" aria-label="Phase error history"></canvas>
+    <canvas id="confSpark" width="264" height="44" aria-label="Sync confidence history"></canvas>
+    <p class="hint" id="driftReadout"></p>
     <p class="hint" id="syncAnalysis"></p>
     <p class="hint" id="syncHint">Every active output is delayed to the slowest intrinsic latency + safety buffer, so all streams land on the same sample.</p>
   </section>
@@ -211,6 +215,15 @@
 <div id="mobileBar">
   <button class="btn btn-ghost btn-sm" id="mobLeft">Sync &amp; Scenes</button>
   <button class="btn btn-ghost btn-sm" id="mobRight">Devices</button>
+</div>
+
+<!-- Command palette (Ctrl/Cmd+K) -->
+<div id="palette" class="palette" hidden>
+  <div class="palette-box card" role="dialog" aria-label="Command palette">
+    <input id="paletteInput" type="text" placeholder="Type a command — align, optimize, scan, scene, toggle…" autocomplete="off" spellcheck="false" />
+    <div id="paletteList"></div>
+    <p class="hint palette-hint">↑↓ navigate · Enter run · Esc close · Ctrl+K toggle</p>
+  </div>
 </div>
 
 <div id="toasts" aria-live="polite"></div>

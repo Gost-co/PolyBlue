@@ -228,6 +228,13 @@ fn sanitize_device_prefs(raw: Option<&Json>) -> Json {
                 pref.obj_set("measuredLatencyMs", Json::Num(m));
             }
         }
+        // Calibration timestamp (epoch ms) so freshness/staleness survives
+        // restarts; only meaningful alongside a measured latency.
+        if let Some(ts) = finite_num(value.get("measuredAtMs")) {
+            if ts > 0.0 {
+                pref.obj_set("measuredAtMs", Json::Num(ts));
+            }
+        }
         if let Some(eq) = sanitize_equalizer_bands(value.get("eq")) {
             pref.obj_set("eq", eq);
         }

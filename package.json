@@ -1,6 +1,6 @@
 {
   "name": "polyblue",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Cross-platform simultaneous multi-device Bluetooth manager with zero-drift audio sync engine for Windows, Linux, and macOS.",
   "license": "MIT",

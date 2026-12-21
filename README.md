@@ -15,7 +15,7 @@
 <br />
 
 [![CI](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml/badge.svg)](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-1.2.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.3.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-06B6D4.svg?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-10B981.svg?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![Rust](https://img.shields.io/badge/Rust-1.74%2B-DEA584.svg?style=flat-square&logo=rust&logoColor=white)](rust/Cargo.toml)
@@ -93,7 +93,7 @@ Modern laptops and desktops ship with Bluetooth 5.2–5.4 radios capable of main
 | Mix completely different brands (Sony + AirPods + JBL + Bose) | **Yes** | No | Partial (often echoes) | No |
 | Eliminates codec latency / echo (`Δ 0.0 ms` phase lock) | **Automatic + ±1 ms trim** | No | No | Vendor-only |
 | Multi-hour quartz crystal clock-drift lock | **2-State Kalman Filter** | No | No | Proprietary |
-| Self-tuning sync intelligence (confidence, governor, optimizer) | **Built-in (v1.2)** | No | No | No |
+| Self-tuning + predictive sync intelligence (confidence, governor, optimizer, drift prediction) | **Built-in (v1.2–1.3)** | No | No | No |
 | Split any 2 speakers into Left / Right Stereo | **Yes (L / R / Stereo / Mono / Sub)** | No | No | Same model only |
 | Per-device 3-band EQ, Solo/Mute & linked master volume | **Yes** | No | No | Limited |
 | Codec quality tiers + measured latency calibration | **Yes** | No | No | No |
@@ -135,6 +135,8 @@ Di      = max(0, Tmaster − (Lᵢ + Δtrim,i))
 - **One-Click Sync Optimizer** — `POST /api/sync/optimize` (3D UI “Optimize Sync”, CLI `polyblue sync optimize`) calibrates every connected-but-uncalibrated output, adopts the suggested safety buffer while the group is drifting, and re-aligns to the master clock — reporting each action taken with before/after analysis. Idempotent when already optimal.
 - **Sync Analysis** — `GET /api/sync/analysis` names the **bottleneck device** driving the master target, computes the **leave-one-out target** without it, per-device latency shares, a safety-buffer suggestion, and an A–D **link grade** per device from RSSI/jitter/packet loss.
 - **Stability Analytics** — `GET /api/sync/stability` (CLI `polyblue sync stability`) exposes rolling per-tick history (180 samples): phase error, jitter, packet loss and confidence with mean/p95/max statistics and trend direction — so slow drift and RF problems are visible before they become audible.
+- **Predictive Drift Intelligence (1.3)** — `GET /api/sync/drift` (CLI `polyblue drift`, 3D UI drift readout + inspector rows) reports per-output Kalman skew (ppm), skew vs the group reference clock, drift already compensated, and a **10-minute drift prediction**; sync analysis adds `worstPredictedDriftMs` and `predictedTargetLatencyMs` (target + worst-case drift headroom). The governor is predictive too: rising stress trends start raising the safety buffer *before* the stress threshold trips.
+- **Calibration Freshness (1.3)** — every measured latency carries a timestamp (persisted); analysis flags calibrations older than 30 minutes as **stale** (`calibrationAgeSec` / `calibrationStale`), and the one-click optimizer refreshes stale calibrations automatically (fresh ones are left alone, keeping it idempotent).
 
 ### 3. Codec Database & Quality Tiers
 
@@ -198,6 +200,9 @@ In `auto` mode the engine upgrades fidelity **only when it fits the group's exis
 ### 7. Observability & Persistence
 
 - **`GET /api/metrics`** — Process-lifetime request counters (total / API / static, response bytes, 4xx/5xx, live WebSocket subscribers), route-handler latency (avg/max ms), auth-failure and rate-limited counters, driver/uptime health. Also `polyblue metrics`.
+- **Security Audit Trail (1.3)** — `GET /api/audit?limit=` (CLI `polyblue audit [limit]`) exposes a bounded 256-event ring buffer of security rejections — failed token auth, auth lockouts, Host/CSRF blocks, LAN-gate rejects — with timestamps, source IPs, and details. `/api/security` includes the retained count (`auditEvents`).
+- **Capabilities Discovery (1.3)** — `GET /api/capabilities` (CLI `polyblue info`) returns daemon version, active driver, feature flags (token auth on/off included), enforced limits, and the endpoint inventory, so UIs and scripts can adapt without probing.
+- **Request IDs (1.3)** — every response carries an `X-Request-Id: pb-<n>` header (monotonic per-process sequence) for support and debugging correlation.
 - **`GET /api/security`** — Live security posture with recommendations (see [Security](#security--privacy)).
 - **Engine Log / Audit Trail** — Every significant action (connects, governor moves, tier caps, auth failures) lands in the in-app Engine Log stream; auth failures in the Rust daemon are audit-logged with throttling.
 - **Atomic Persistence** — All scenes, calibrations, EQ curves, trims, aliases, favorites, proximity rules, and settings persist to `~/.config/polyblue/state.json` (override with `POLYBLUE_DATA_DIR`) via temp-file + rename writes with 160 ms coalescing — a power loss can never truncate your configuration. Export/import the whole profile as JSON (`GET /api/config/export`, `POST /api/config/import`).
@@ -213,7 +218,9 @@ PolyBlue ships **four control surfaces** over one daemon contract (`:4720` REST 
 A dependency-free front-end — hand-written HTML/CSS/vanilla-JS modules plus a vendored Three.js scene, **no build step**:
 
 - **Live 3D piconet scene** — a glowing master-clock core anchors orbiting device nodes (radar angle + estimated distance from RSSI); connected audio streams draw latency beams with travelling packets coloured by live phase error. Orbit / Top / Core / Reset camera presets; drag to orbit, scroll to zoom, click a node to inspect it.
-- **Zero-Drift Sync panel** — master target, max phase error, last-calibrated time, sync/auto-align/Kalman toggles, safety-buffer and master-volume sliders, linked volume, **Auto-Align All Outputs**, **Optimize Sync**, a phase-error **sparkline**, the bottleneck explanation with live confidence score, and the `autoSafetyBuffer` governor toggle.
+- **Command Palette (`Ctrl`/`Cmd`+`K`)** — fuzzy-filtered keyboard actions for the whole console: align, optimize, scan, connect favorites, disconnect-all-audio, launch scenes (normal + exclusive), every sync/settings toggle with live ON/OFF state, camera views, security posture, and drift refresh. ↑↓ to navigate, Enter to run, Esc to close.
+- **Zero-Drift Sync panel** — master target, max phase error, last-calibrated time, sync/auto-align/Kalman toggles, safety-buffer and master-volume sliders, linked volume, **Auto-Align All Outputs**, **Optimize Sync**, a phase-error **sparkline** plus a **sync-confidence sparkline**, a live **clock-drift readout** (per-device skew vs reference + worst 10-minute prediction), the bottleneck explanation with live confidence score, and the `autoSafetyBuffer` governor toggle.
+- **Drift & Calibration Inspector Rows (1.3)** — per-device skew vs reference (ppm), 10-minute predicted drift, compensated drift, and calibration age/staleness, straight from `/api/sync/drift`.
 - **Devices panel** — search filtering, multi-select with Connect/Disconnect batches, favorites, add-device form, per-device Connect buttons with codec/RSSI/battery state.
 - **Device inspector** — volume, codec, EQ preset, channel routing, fine offset, **Transfer Quality** tier selector, and **Measure true latency** calibration.
 - **RF Lab card** — interference slider (0–100%) driving the virtual radio's congestion model.
@@ -260,6 +267,9 @@ polyblue sync optimize                 Calibrate + adopt suggested safety + re-a
 polyblue sync stability                Rolling phase/jitter/loss/confidence analytics
 polyblue metrics                       Show daemon request counters & uptime
 polyblue security                      Show daemon security posture & recommendations
+polyblue drift                         Per-device clock drift & 10-min prediction
+polyblue audit [limit]                 Recent security audit events
+polyblue info                          Daemon version, feature flags & limits
 polyblue group list                    List saved multi-device scenes
 polyblue group run <group-id>          Launch all devices in a scene simultaneously
 polyblue doctor                        Display OS stack diagnostics & LAN remote URLs
@@ -273,6 +283,9 @@ polyblue connect 7C:96:D2:4A:1B:88 40:98:AD:9E:33:12 58:FC:C6:81:F0:2A
 polyblue sync align
 polyblue sync offset 7C:96:D2:4A:1B:88 -4
 polyblue group run grp-party-stereo --exclusive
+polyblue drift
+polyblue audit 50
+polyblue info
 polyblue doctor
 ```
 
@@ -489,6 +502,7 @@ cd ui3d && npm install && npm run vendor
 | `POST` | `/api/sync/auto-align` | Clear drift accumulators and phase-lock all outputs to `0.0 ms` |
 | `GET` | `/api/sync/analysis` | Bottleneck device, leave-one-out target, latency shares, suggested safety, per-link grades |
 | `GET` | `/api/sync/stability` | Rolling per-tick stability analytics: phase/jitter/loss/confidence distributions and trend |
+| `GET` | `/api/sync/drift` | Per-device Kalman drift report: skew vs reference, compensated drift, 10-min prediction, calibration freshness (Rust daemon) |
 | `POST` | `/api/sync/optimize` | Self-tune: calibrate uncalibrated outputs, adopt suggested safety buffer, re-align |
 | `PATCH` | `/api/sync` | Toggle sync lock, Kalman drift correction, jitter buffer, linked master volume, safety buffer |
 | `POST` | `/api/lab/interference` | Drive the virtual RF lab (`{ "level": 0.0–1.0 }`) |
@@ -499,7 +513,9 @@ cd ui3d && npm install && npm run vendor
 | `GET` | `/api/config/export` | Export all scenes, calibrations, EQ curves, and device preferences as JSON |
 | `POST` | `/api/config/import` | Import a saved PolyBlue JSON profile |
 | `GET` | `/api/metrics` | Request counters, bytes, errors, WS subscribers, route latency, auth/rate-limit counters (Rust daemon) |
-| `GET` | `/api/security` | Security posture: token auth, LAN remote, allowed hosts, counters, recommendations |
+| `GET` | `/api/security` | Security posture: token auth, LAN remote, allowed hosts, counters, audit count, recommendations |
+| `GET` | `/api/audit?limit=` | Security audit trail: bounded ring (256) of auth failures, lockouts, Host/CSRF/LAN rejects (Rust daemon) |
+| `GET` | `/api/capabilities` | Version, driver, feature flags, enforced limits, endpoint inventory (Rust daemon) |
 
 ### WebSocket Stream (`ws://localhost:4720/ws`)
 
@@ -614,7 +630,7 @@ polyblue/
 
 - **100% Local Execution** — PolyBlue runs entirely on your own machine (`localhost` or your private LAN). No analytics, no telemetry beacons, no account sign-ins, and no external API calls. The only outbound traffic is your browser asking *you* for the page.
 - **Strict Input & Hardware Safety** — All native Bluetooth shell arguments validate hardware MAC addresses (`isValidMacAddress`), escape audio card identifiers, and sanitize numeric API/CLI inputs against `NaN` or out-of-range values before touching OS drivers. Request bodies are capped (413 over 1 MB), headers capped at 64, and malformed JSON can never crash the daemon.
-- **Optional API Token Auth** — Set `POLYBLUE_API_TOKEN` and every `/api/*` route (except the `GET /api/health` probe) plus WebSocket upgrades require the token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket). Rejected attempts are counted (`authFailures` in `/api/metrics`), audit-logged with throttling, and compared in constant time. The 3D UI has a token field; the CLI reads `POLYBLUE_TOKEN`.
+- **Optional API Token Auth** — Set `POLYBLUE_API_TOKEN` and every `/api/*` route (except the `GET /api/health` probe) plus WebSocket upgrades require the token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket). Rejected attempts are counted (`authFailures` in `/api/metrics`), audit-logged with throttling, recorded in the security audit ring (`GET /api/audit`), and compared in constant time. The 3D UI has a token field; the CLI reads `POLYBLUE_TOKEN`.
 - **CSRF & DNS-Rebinding Guards** — Cross-origin “simple request” mutations from untrusted Origins are rejected server-side (a forged form post can't produce the required custom header / JSON content-type / valid token). API/WS traffic only accepts loopback/private/`POLYBLUE_ALLOWED_HOSTS` Host names, defeating rebinding attacks from malicious websites.
 - **Per-IP Rate Limiting (non-loopback)** — API/WS clients from non-loopback addresses are limited to 600 requests/minute (→ 429); 10 authentication failures within a minute trigger a 120 s lockout (→ 403). Loopback clients are exempt. Counters surface in `/api/metrics` (`rateLimitedRequests`) and `/api/security` (`blockedIps`).
 - **Content-Security-Policy** — HTML responses carry a strict CSP whose `script-src` allowlist is generated per page from SHA-256 hashes of that page's own inline scripts — no `'unsafe-inline'` scripts for either UI. Plus `X-Frame-Options: DENY`, a restrictive `Permissions-Policy`, `nosniff`, and `no-referrer`.
@@ -635,7 +651,7 @@ npm run typecheck   # Strict TypeScript checks across all packages (builds @poly
 npm test            # TypeScript unit tests (sync math, Kalman drift, NaN guards, RF budget) + daemon API & WS tests
 npm run build       # Production compilation for shared, daemon, CLI, and Vite UI bundles
 
-cargo test --release --manifest-path rust/Cargo.toml   # Rust unit tests (42: JSON, codecs/tiers, store, drivers, engine, server security)
+cargo test --release --manifest-path rust/Cargo.toml   # Rust unit tests (46: JSON, codecs/tiers/Kalman, store, drivers, engine incl. drift/governor, server security/audit)
 ```
 
 CI runs the multi-OS matrix (Ubuntu / Windows / macOS) on every push — see the badge at the top.

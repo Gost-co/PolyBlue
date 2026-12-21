@@ -129,6 +129,38 @@ fn group_stress(inner: &Inner) -> (f64, f64, f64, f64) {
     (p + j * 0.25 + l * 0.75, p, j, l)
 }
 
+/// A measured latency calibration is considered stale after 30 minutes
+/// (codec pipelines, firmware DSP paths, and radio conditions drift over
+/// time). Legacy calibrations recorded before 1.3 carry no timestamp and
+/// count as stale until refreshed once.
+const CALIBRATION_STALE_MS: i64 = 30 * 60 * 1000;
+
+/// Calibration freshness for one device: `(calibrated, ageSecs, stale)`.
+/// `ageSecs` is `None` when the calibration predates timestamping.
+fn calibration_state(dev: &Json, now: i64) -> (bool, Option<f64>, bool) {
+    let audio = dev.get("audio");
+    let measured = audio
+        .and_then(|a| a.get("measuredLatencyMs"))
+        .and_then(|v| v.as_f64());
+    match measured {
+        None => (false, None, false),
+        Some(_) => match audio
+            .and_then(|a| a.get("measuredAtMs"))
+            .and_then(|v| v.as_f64())
+        {
+            Some(ts) if ts > 0.0 => {
+                let age_ms = (now as f64 - ts).max(0.0);
+                (
+                    true,
+                    Some(round2(age_ms / 1000.0)),
+                    age_ms > CALIBRATION_STALE_MS as f64,
+                )
+            }
+            _ => (true, None, true),
+        },
+    }
+}
+
 /// Resolves effective codec quality tiers for connected audio devices.
 /// Explicit modes apply as-is; `auto` (the default) picks the
 /// highest-fidelity tier that still fits the group's current latency
@@ -780,6 +812,11 @@ impl Engine {
                 if (5.0..=500.0).contains(&m) {
                     audio_set(dev, "measuredLatencyMs", Json::Num(m));
                     audio_set(dev, "intrinsicLatencyMs", Json::Num(m));
+                    if let Some(ts) = p.get("measuredAtMs").and_then(|v| v.as_f64()) {
+                        if ts > 0.0 {
+                            audio_set(dev, "measuredAtMs", Json::Num(ts));
+                        }
+                    }
                 }
             }
         }
@@ -795,7 +832,7 @@ impl Engine {
         if let Some(fav) = dev.get("favorite") {
             pref.obj_set("favorite", fav.clone());
         }
-        for key in ["volume", "routing", "manualOffsetMs", "codec", "qualityMode", "measuredLatencyMs", "eq"] {
+        for key in ["volume", "routing", "manualOffsetMs", "codec", "qualityMode", "measuredLatencyMs", "measuredAtMs", "eq"] {
             if let Some(v) = audio.get(key) {
                 pref.obj_set(key, v.clone());
             }
@@ -1291,6 +1328,10 @@ impl Engine {
                 if ad > ac - 5.0 {
                     next.obj_set("autoDisconnectRssi", Json::Num((ac - 5.0).max(-100.0)));
                 }
+                     let ad = next.get("autoDisconnectRssi").and_then(|v| v.as_f64()).unwrap_or(-88.0);
+                if ad > ac - 5.0 {
+                    next.obj_set("autoDisconnectRssi", Json::Num((ac - 5.0).max(-100.0)));
+                }
                 dev.obj_set("proximity", next);
             }
 
@@ -1422,6 +1463,7 @@ impl Engine {
                         // pipeline — drop it on codec switch.
                         if let Some(a) = dev.get_mut("audio") {
                             remove_key(a, "measuredLatencyMs");
+                            remove_key(a, "measuredAtMs");
                         }
                         if dev.dev_connected() {
                             dev.obj_set("bitrateKbps", Json::Num(bitrate));
@@ -1822,7 +1864,27 @@ impl Engine {
                 .get("safetyBufferMs")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(12.0);
-            let next = if stress > 3.0 {
+            // Predictive (1.3): a rising stress trend over recent samples
+            // counts as stressed even before the 3.0 threshold trips, so
+            // the buffer starts growing ahead of audible drift.
+            fn sample_stress(x: &StabilitySample) -> f64 {
+                x.phase_error_ms + x.avg_jitter_ms * 0.25 + x.avg_loss_pct * 0.75
+            }
+            let rising = {
+                let s = &inner.stability;
+                if s.len() >= 6 {
+                    let n = s.len();
+                    let recent: f64 =
+                        s.iter().skip(n - 3).map(sample_stress).sum::<f64>() / 3.0;
+                    let prior: f64 =
+                        s.iter().skip(n - 6).take(3).map(sample_stress).sum::<f64>() / 3.0;
+                    recent > prior + 0.3
+                } else {
+                    false
+                }
+            };
+            let stressed = stress > 3.0 || (stress > 2.0 && rising);
+            let next = if stressed {
                 inner.safety_bad_ticks += 1;
                 inner.safety_good_ticks = 0;
                 if inner.safety_bad_ticks >= 2 && safety < 80.0 {
@@ -2020,6 +2082,7 @@ impl Engine {
             let cloned = {
                 let dev = &mut inner.devices_cache[idx];
                 audio_set(dev, "measuredLatencyMs", Json::Num(measured));
+                audio_set(dev, "measuredAtMs", Json::Num(now_ms() as f64));
                 audio_set(dev, "intrinsicLatencyMs", Json::Num(measured));
                 dev.clone()
             };
@@ -2054,8 +2117,13 @@ impl Engine {
     /// become without it, each device's share of the target, and a safety
     /// buffer suggestion when the group is drifting past the lock threshold.
     pub fn sync_analysis(&self) -> Json {
-        let (devices, safety, enabled, max_error) = {
+        let (devices, safety, enabled, max_error, skews, now) = {
             let inner = self.inner.lock().unwrap();
+            let skews: HashMap<String, f64> = inner
+                .drift
+                .iter()
+                .map(|(id, est)| (id.clone(), est.skew_ppm()))
+                .collect();
             (
                 inner.devices_cache.clone(),
                 inner
@@ -2073,6 +2141,8 @@ impl Engine {
                     .get("maxPhaseErrorMs")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0),
+                skews,
+                now_ms(),
             )
         };
         let plan = compute_sync_plan(&devices, enabled, safety);
@@ -2168,6 +2238,41 @@ impl Engine {
             None => out.obj_set("bottleneck", Json::Null),
         }
         out.obj_set("targetWithoutBottleneckMs", Json::Num(round2(without_ms)));
+
+        // Calibration freshness per device (1.3).
+        let calib: HashMap<String, (bool, Option<f64>, bool)> = devices
+            .iter()
+            .map(|d| (d.dev_id(), calibration_state(d, now)))
+            .collect();
+
+        // Predictive drift (1.3): worst-case relative clock wander over a
+        // 10-minute horizon vs the group reference skew, and the master
+        // target including that headroom. 1 ppm over 600 s = 0.6 ms.
+        let (reference_skew, worst_pred_ms) = {
+            let vals: Vec<f64> = rows
+                .iter()
+                .filter_map(|r| skews.get(&r.0))
+                .copied()
+                .collect();
+            if vals.is_empty() {
+                (0.0, 0.0)
+            } else {
+                let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+                let worst = vals
+                    .iter()
+                    .map(|s| (s - mean).abs() * 0.6)
+                    .fold(0.0f64, f64::max);
+                (mean, worst)
+            }
+        };
+        out.obj_set("driftHorizonMin", Json::Num(10.0));
+        out.obj_set("referenceSkewPpm", Json::Num(round2(reference_skew)));
+        out.obj_set("worstPredictedDriftMs", Json::Num(round2(worst_pred_ms)));
+        out.obj_set(
+            "predictedTargetLatencyMs",
+            Json::Num(round2(target + worst_pred_ms)),
+        );
+
         let per: Vec<Json> = rows
             .iter()
             .map(|(id, name, codec, base, score, grade, rssi, jitter, loss)| {
@@ -2189,6 +2294,17 @@ impl Engine {
                 o.obj_set("rssiDbm", Json::Num(round2(*rssi)));
                 o.obj_set("jitterMs", Json::Num(round2(*jitter)));
                 o.obj_set("packetLossPct", Json::Num(round2(*loss)));
+                let (calibrated, age_secs, stale) =
+                    calib.get(id).copied().unwrap_or((false, None, false));
+                o.obj_set("calibrated", Json::Bool(calibrated));
+                o.obj_set(
+                    "calibrationAgeSec",
+                    match age_secs {
+                        Some(a) => Json::Num(a),
+                        None => Json::Null,
+                    },
+                );
+                o.obj_set("calibrationStale", Json::Bool(stale));
                 o
             })
             .collect();
@@ -2196,8 +2312,86 @@ impl Engine {
         out
     }
 
+    /// Per-device clock-drift report (1.3): Kalman-filtered skew for
+    /// every connected audio output, skew relative to the group
+    /// reference clock, drift already compensated, a 10-minute drift
+    /// prediction vs the reference, and calibration freshness.
+    pub fn drift_report(&self) -> Json {
+        let inner = self.inner.lock().unwrap();
+        let now = now_ms();
+        let connected: Vec<&Json> = inner
+            .devices_cache
+            .iter()
+            .filter(|d| d.dev_connected() && d.audio_supports_audio())
+            .collect();
+        let skew_of = |id: &str| -> Option<f64> {
+            inner.drift.get(id).map(|est| est.skew_ppm())
+        };
+        let known: Vec<f64> = connected
+            .iter()
+            .filter_map(|d| skew_of(&d.dev_id()))
+            .collect();
+        let reference = if known.is_empty() {
+            0.0
+        } else {
+            known.iter().sum::<f64>() / known.len() as f64
+        };
+
+        let mut rows: Vec<(f64, Json)> = Vec::new();
+        for dev in &connected {
+            let id = dev.dev_id();
+            let skew = skew_of(&id).unwrap_or(0.0);
+            let rel = skew - reference;
+            let compensated = inner.drift_accum.get(&id).copied().unwrap_or(0.0);
+            let (calibrated, age_secs, stale) = calibration_state(dev, now);
+            let mut o = Json::new_obj();
+            o.obj_set("id", Json::str(&id));
+            o.obj_set(
+                "name",
+                Json::str(dev.get("name").and_then(|v| v.as_str()).unwrap_or("")),
+            );
+            o.obj_set(
+                "codec",
+                Json::str(
+                    dev.get("audio")
+                        .and_then(|a| a.get("codec"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                ),
+            );
+            o.obj_set("skewPpm", Json::Num(round2(skew)));
+            o.obj_set("skewVsRefPpm", Json::Num(round2(rel)));
+            o.obj_set("compensatedMs", Json::Num(round2(compensated)));
+            o.obj_set("predictedDrift10mMs", Json::Num(round2(rel * 0.6)));
+            o.obj_set("calibrated", Json::Bool(calibrated));
+            o.obj_set(
+                "calibrationAgeSec",
+                match age_secs {
+                    Some(a) => Json::Num(a),
+                    None => Json::Null,
+                },
+            );
+            o.obj_set("calibrationStale", Json::Bool(stale));
+            rows.push((rel.abs(), o));
+        }
+        rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let worst = rows.first().map(|r| r.0 * 0.6).unwrap_or(0.0);
+
+        let mut out = Json::new_obj();
+        out.obj_set("ok", Json::Bool(true));
+        out.obj_set("horizonMin", Json::Num(10.0));
+        out.obj_set("referenceSkewPpm", Json::Num(round2(reference)));
+        out.obj_set("worstPredictedDriftMs", Json::Num(round2(worst)));
+        out.obj_set(
+            "devices",
+            Json::Arr(rows.into_iter().map(|(_, o)| o).collect()),
+        );
+        out
+    }
+
     /// One-click self-tuning: calibrates any connected audio device that
-    /// has no measured latency yet, adopts the suggested safety buffer
+    /// has no measured latency yet (or whose calibration is stale),
+    /// adopts the suggested safety buffer
     /// while the group is drifting, and re-aligns the group. Drivers
     /// without calibration support simply keep their spec values.
     pub fn optimize_sync(&self) -> Result<Json, String> {
@@ -2205,32 +2399,48 @@ impl Engine {
         let mut actions: Vec<String> = Vec::new();
         let mut calibrated: Vec<String> = Vec::new();
 
-        let candidates: Vec<String> = {
+        // Candidates: never calibrated, or calibration is stale (>30 min,
+        // or predates timestamping). Fresh calibrations are left alone so
+        // the optimizer stays idempotent.
+        let opt_now = now_ms();
+        let candidates: Vec<(String, bool)> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .devices_cache
                 .iter()
                 .filter(|d| d.dev_connected() && d.audio_supports_audio())
-                .filter(|d| {
-                    !matches!(
-                        d.get("audio").and_then(|a| a.get("measuredLatencyMs")),
-                        Some(Json::Num(_))
-                    )
+                .filter_map(|d| {
+                    let (calibrated, _, stale) = calibration_state(d, opt_now);
+                    if calibrated && !stale {
+                        None
+                    } else {
+                        Some((d.dev_id(), stale))
+                    }
                 })
-                .map(|d| d.dev_id())
                 .collect()
         };
-        for id in &candidates {
+        let mut stale_refreshed: Vec<String> = Vec::new();
+        for (id, was_stale) in &candidates {
             if self.calibrate_device(id).is_ok() {
                 calibrated.push(id.clone());
+                if *was_stale {
+                    stale_refreshed.push(id.clone());
+                }
             }
         }
         if !calibrated.is_empty() {
-            actions.push(format!(
+            let mut msg = format!(
                 "Calibrated {} device(s): {}",
                 calibrated.len(),
                 calibrated.join(", ")
-            ));
+            );
+            if !stale_refreshed.is_empty() {
+                msg.push_str(&format!(
+                    " ({} refreshed — calibration was stale)",
+                    stale_refreshed.len()
+                ));
+            }
+            actions.push(msg);
         }
 
         let safety_before = before
@@ -2903,11 +3113,20 @@ impl Engine {
                 };
 
                 if let Some(synthetic_offset) = filtered_skew {
+                    // Integrate the driver-reported skew rate into the
+                    // measurement (1.3): a constant offset input teaches
+                    // the Kalman nothing, whereas the accumulated offset
+                    // ∫skew·dt + phase error lets the skew state actually
+                    // converge to each device's clock rate.
+                    let dt_s = (((now - inner.last_tick_ms) as f64) / 1000.0).clamp(0.05, 30.0);
                     let estimator = inner
                         .drift
                         .entry(id.clone())
                         .or_insert_with(KalmanDriftEstimator::new);
-                    let (_offset, skew) = estimator.update(synthetic_offset, now);
+                    let integrated = synthetic_offset
+                        + estimator.offset_ms()
+                        + cur_drift * dt_s * 0.001;
+                    let (_offset, skew) = estimator.update(integrated, now);
                     tick_skews.insert(id.clone(), skew);
                     if drift_correction {
                         let blended = round2(cur_drift * 0.85 + skew * 0.15);
@@ -3108,6 +3327,136 @@ mod tests {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         assert!(safety > 12.0, "governor should raise safety under stress, got {safety}");
+    }
+
+    #[test]
+    fn kalman_skew_getter_tracks_rising_offsets() {
+        let mut est = KalmanDriftEstimator::new();
+        let mut t = 0i64;
+        for i in 0..40 {
+            t += 1000;
+            est.update(i as f64 * 0.5, t);
+        }
+        assert!(
+            est.skew_ppm() > 0.0,
+            "rising offsets should yield positive skew, got {}",
+            est.skew_ppm()
+        );
+        assert!(est.offset_ms() > 0.0);
+    }
+
+    #[test]
+    fn drift_report_and_calibration_freshness() {
+        let engine = test_engine();
+        let report = engine.drift_report();
+        assert_eq!(report.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            report.get("horizonMin").and_then(|v| v.as_f64()),
+            Some(10.0)
+        );
+        let devices = report
+            .get("devices")
+            .and_then(|v| v.as_arr())
+            .expect("devices array");
+        assert!(
+            !devices.is_empty(),
+            "expected connected audio devices in drift report"
+        );
+        for d in devices {
+            assert!(d.get("skewVsRefPpm").is_some());
+            assert!(d.get("predictedDrift10mMs").is_some());
+            assert!(d.get("calibrated").is_some());
+        }
+
+        let target_id = devices[0]
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        engine.calibrate_device(&target_id).expect("calibrate");
+
+        let find_row = |e: &Engine| -> Json {
+            e.sync_analysis()
+                .get("devices")
+                .and_then(|v| v.as_arr())
+                .unwrap()
+                .iter()
+                .find(|d| d.get("id").and_then(|v| v.as_str()) == Some(target_id.as_str()))
+                .expect("analysis row")
+                .clone()
+        };
+        let row = find_row(&engine);
+        assert_eq!(row.get("calibrated").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            row.get("calibrationStale").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let age = row
+            .get("calibrationAgeSec")
+            .and_then(|v| v.as_f64())
+            .expect("age secs");
+        assert!(age >= 0.0 && age < 60.0, "fresh calibration age, got {age}");
+
+        // Backdate the calibration by an hour: it must report stale.
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            for dev in inner.devices_cache.iter_mut() {
+                if dev.dev_id() == target_id {
+                    audio_set(
+                        dev,
+                        "measuredAtMs",
+                        Json::Num((now_ms() - 3_600_000) as f64),
+                    );
+                }
+            }
+        }
+        let row = find_row(&engine);
+        assert_eq!(
+            row.get("calibrationStale").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn auto_safety_governor_predictive_on_rising_trend() {
+        let engine = test_engine();
+        let mut patch = Json::new_obj();
+        patch.obj_set("autoSafetyBuffer", Json::Bool(true));
+        engine.update_settings(&patch).expect("enable governor");
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.sync_state.obj_set("safetyBufferMs", Json::Num(12.0));
+            inner.safety_bad_ticks = 1;
+            // Stress ≈ 2.4 — below the 3.0 threshold, inside the
+            // predictive band (> 2.0 with a rising trend).
+            for dev in inner.devices_cache.iter_mut() {
+                if dev.dev_connected() && dev.audio_supports_audio() {
+                    dev.obj_set("jitterMs", Json::Num(6.0));
+                    dev.obj_set("packetLossPct", Json::Num(1.2));
+                }
+            }
+            for i in 0..6i64 {
+                inner.stability.push_back(StabilitySample {
+                    ts_ms: now_ms() + i,
+                    target_ms: 208.0,
+                    phase_error_ms: 0.2 + i as f64 * 0.3,
+                    avg_jitter_ms: 1.0 + i as f64 * 0.5,
+                    avg_loss_pct: 0.2,
+                    confidence: 90.0,
+                });
+            }
+        }
+        engine.update_auto_safety();
+        let inner = engine.inner.lock().unwrap();
+        let safety = inner
+            .sync_state
+            .get("safetyBufferMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        assert!(
+            safety > 12.0,
+            "predictive governor should raise safety on rising trend, got {safety}"
+        );
     }
 
     #[test]

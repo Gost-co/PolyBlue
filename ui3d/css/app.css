@@ -361,6 +361,44 @@ input[type="range"]::-moz-range-thumb { width: 11px; height: 11px; border-radius
 #deviceSearch { width: 100%; outline: none; }
 .add-form { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 8px; padding: 10px; border: 1px dashed var(--stroke); border-radius: 10px; background: rgba(8, 20, 38, 0.45); }
 .add-form[hidden] { display: none; }
+
+/* Command palette (Ctrl/Cmd+K) */
+.palette {
+  position: fixed; inset: 0; z-index: 120;
+  background: rgba(2, 6, 14, 0.62);
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 12vh 16px 16px;
+}
+.palette[hidden] { display: none; }
+.palette-box {
+  width: min(560px, 100%); margin: 0;
+  background: var(--panel-strong);
+  border: 1px solid var(--stroke-strong);
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(56, 189, 248, 0.12);
+  padding: 10px;
+}
+.palette-box input {
+  width: 100%; box-sizing: border-box;
+  background: rgba(4, 10, 20, 0.85);
+  border: 1px solid var(--stroke-strong);
+  border-radius: 9px;
+  color: var(--text);
+  font-size: 14px; padding: 10px 12px; outline: none;
+}
+.palette-box input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22); }
+#paletteList { margin-top: 8px; max-height: 46vh; overflow-y: auto; }
+.pal-item {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  padding: 8px 10px; border-radius: 8px; cursor: pointer;
+  font-size: 13px; color: var(--text-dim);
+}
+.pal-item small { font-size: 11px; color: var(--text-faint); white-space: nowrap; }
+.pal-item.active { background: rgba(56, 189, 248, 0.16); color: var(--text); }
+.pal-item.active small { color: var(--accent); }
+.pal-empty { color: var(--text-faint); cursor: default; font-style: italic; }
+.palette-hint { margin: 8px 2px 2px; text-align: right; }
 #labCard .chip { transition: background 0.3s, color 0.3s; }
 #labChip.locked { color: var(--emerald); border-color: rgba(52,211,153,0.5); }
 #labChip.drift { color: var(--amber); border-color: rgba(251,191,36,0.5); }
