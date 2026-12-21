@@ -116,7 +116,11 @@ export function sanitizeGroup(raw: unknown): DeviceGroup | null {
   if (members.length === 0) return null;
 
   const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Untitled Scene';
-  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `grp-${Date.now().toString(36)}`;
+  // Random suffix: two sanitized groups in the same millisecond must not collide.
+  const id =
+    typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim()
+      : `grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const accent: DeviceGroup['accent'] = VALID_ACCENTS.includes(raw.accent as DeviceGroup['accent'])
     ? (raw.accent as DeviceGroup['accent'])
     : 'cyan';
@@ -321,9 +325,20 @@ export class StateStore {
     }
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-      fs.writeFileSync(this.filePath, JSON.stringify(this.state, null, 2), 'utf8');
+      // Atomic write: serialize to a temp file in the same directory, then
+      // rename over the target. A crash/power-loss mid-write can no longer
+      // truncate state.json into unreadable JSON (which forced a full reset).
+      const tmpPath = `${this.filePath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), 'utf8');
+      fs.renameSync(tmpPath, this.filePath);
     } catch {
-      // Ignore write failures in read-only environments
+      // Clean up a stranded temp file, then ignore write failures in
+      // read-only environments.
+      try {
+        fs.rmSync(`${this.filePath}.tmp-${process.pid}`, { force: true });
+      } catch {
+        // Ignore
+      }
     }
   }
 

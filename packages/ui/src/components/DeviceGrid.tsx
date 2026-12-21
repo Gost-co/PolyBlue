@@ -1,12 +1,15 @@
 import { useMemo, useState } from 'react';
 import {
   Battery,
+  BluetoothOff,
   Check,
   CheckSquare,
   Clock,
   Link2,
   Layers,
+  Radar,
   Search,
+  SearchX,
   Settings2,
   Star,
   Unlink,
@@ -32,6 +35,7 @@ interface DeviceGridProps {
   onAutoAlign: () => void;
   onSaveSelectionAsGroup: (ids: string[]) => void;
   onOpenSyncStudio: () => void;
+  onScanDevices?: () => void;
 }
 
 const PHASE_LABEL: Record<BluetoothDevice['phase'], string> = {
@@ -57,7 +61,8 @@ export function DeviceGrid({
   onInspectDevice,
   onAutoAlign,
   onSaveSelectionAsGroup,
-  onOpenSyncStudio
+  onOpenSyncStudio,
+  onScanDevices
 }: DeviceGridProps) {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [query, setQuery] = useState('');
@@ -88,106 +93,159 @@ export function DeviceGrid({
       });
   }, [devices, filter, query]);
 
-  const connectedAudioCount = devices.filter((d) => d.connected && d.audio.supportsAudio).length;
-  const disconnectedFavorites = devices.filter((d) => d.favorite && !d.connected);
-  const selectedSet = new Set(selectedIds);
-  const audioIds = devices.filter((d) => d.audio.supportsAudio).map((d) => d.id);
+  // Single-pass derived stats — recomputed only when the device list changes,
+  // not on every keystroke/render like the previous inline filters did.
+  const stats = useMemo(() => {
+    let connectedAudio = 0;
+    let audio = 0;
+    let favorites = 0;
+    const audioIdList: string[] = [];
+    const disconnectedFav: BluetoothDevice[] = [];
+    for (const d of devices) {
+      if (d.audio.supportsAudio) {
+        audio += 1;
+        audioIdList.push(d.id);
+        if (d.connected) connectedAudio += 1;
+      }
+      if (d.favorite) {
+        favorites += 1;
+        if (!d.connected) disconnectedFav.push(d);
+      }
+    }
+    return { connectedAudio, audio, favorites, audioIdList, disconnectedFav };
+  }, [devices]);
+
+  const { selectedSet, selectedDisconnected, selectedConnected } = useMemo(() => {
+    const set = new Set(selectedIds);
+    const byId = new Map(devices.map((d) => [d.id, d]));
+    const disconnected: string[] = [];
+    const connected: string[] = [];
+    for (const id of selectedIds) {
+      const dev = byId.get(id);
+      if (dev?.connected) connected.push(id);
+      else disconnected.push(id);
+    }
+    return { selectedSet: set, selectedDisconnected: disconnected, selectedConnected: connected };
+  }, [devices, selectedIds]);
+
+  const disconnectedFavorites = stats.disconnectedFav;
+  const audioIds = stats.audioIdList;
   const allAudioSelected = audioIds.length > 0 && audioIds.every((id) => selectedSet.has(id));
-  const selectedDisconnected = selectedIds.filter((id) => !devices.find((d) => d.id === id)?.connected);
-  const selectedConnected = selectedIds.filter((id) => devices.find((d) => d.id === id)?.connected);
 
   return (
     <div className="space-y-5 pb-24">
-      <section className="pb-dashboard-intro flex flex-col sm:flex-row sm:items-end justify-between gap-5 px-1 pb-1">
+      <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-5 px-1 pb-1">
         <div>
-          <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[.18em] text-[#525252]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#82967c]" /> PolyBlue Studio <span className="text-slate-400">/</span> Devices
+          <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.18em] text-slate-500 dark:text-slate-400">
+            <span className={`w-1.5 h-1.5 rounded-full ${adapter.powered ? 'bg-emerald-400 pb-live-dot' : 'bg-rose-400'}`} />
+            PolyBlue Studio <span className="text-slate-300 dark:text-slate-600">/</span> Devices
           </div>
-          <h2 className="mt-2 text-3xl sm:text-[2.45rem] leading-none font-medium tracking-[-.055em] text-slate-900 dark:text-slate-100">
-            Your devices, <span className="text-[#525252]">in sync.</span>
+          <h2 className="mt-2 text-[32px] sm:text-[40px] leading-[1.02] font-semibold tracking-[-0.04em] text-slate-900 dark:text-white">
+            Your devices,{' '}
+            <span className="bg-gradient-to-r from-sky-400 via-cyan-400 to-emerald-400 bg-clip-text text-transparent">
+              in sync.
+            </span>
           </h2>
-          <p className="mt-2.5 text-sm text-slate-500 dark:text-slate-400">A clear view of every connection, signal and audio link.</p>
+          <p className="mt-2.5 text-sm text-slate-500 dark:text-slate-400">
+            Every connection, signal and audio link — one calm control plane.
+          </p>
         </div>
-        <div className="pb-connection-summary flex items-center gap-3 self-start sm:self-auto px-4 py-3 rounded-2xl border border-slate-200/80 dark:border-[#363d38] bg-white/80 dark:bg-[#202522]">
-          <span className={`w-2.5 h-2.5 rounded-full ${adapter.powered ? 'bg-[#525252] shadow-[0_0_0_4px_rgba(82,82,82,.12)]' : 'bg-amber-400'}`} />
+        <div className="flex items-center gap-3 self-start sm:self-auto px-4 py-3 rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-white/80 dark:bg-white/[0.03] backdrop-blur">
+          <span
+            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+              adapter.powered ? 'bg-emerald-400 pb-live-dot' : 'bg-amber-400'
+            }`}
+          />
           <div>
-            <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">{adapter.powered ? `${adapter.activeLinks} active links` : 'Bluetooth is off'}</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">{adapter.powered ? `${devices.length} devices in range` : 'Turn on your adapter to connect'}</div>
+            <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+              {adapter.powered ? `${adapter.activeLinks} active links` : 'Bluetooth is off'}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {adapter.powered ? `${devices.length} devices in range` : 'Turn on your adapter to connect'}
+            </div>
           </div>
         </div>
       </section>
+
       {/* Top KPI Summary Strip */}
-      <div className="pb-kpi-grid grid grid-cols-2 xl:grid-cols-4 gap-3">
-        <div className="pb-kpi-card pb-kpi-card--hero p-4 rounded-2xl border border-slate-200 dark:border-[#1F293D] bg-white dark:bg-[#0E1420]">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+        <div className="pb-kpi-card relative overflow-hidden p-4 sm:p-5 rounded-2xl border border-cyan-400/20 bg-gradient-to-br from-[#0c2233] via-[#0a141f] to-[#071018] text-white shadow-[0_12px_36px_rgb(14_116_144/0.22)]">
+          <div className="pointer-events-none absolute -right-10 -bottom-14 w-44 h-44 rounded-full border border-cyan-300/20 shadow-[0_0_0_16px_rgb(103_232_249/0.05),0_0_0_34px_rgb(103_232_249/0.03)]" />
+          <div className="relative flex items-center justify-between text-xs text-cyan-100/70">
             <span>Simultaneous Links</span>
-            <Link2 className="w-4 h-4 text-cyan-500" />
+            <Link2 className="w-4 h-4 text-cyan-300" />
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono text-slate-900 dark:text-white">
-              {adapter.activeLinks}
-            </span>
-            <span className="text-xs font-mono text-slate-500">/ {adapter.maxSimultaneousLinks} max</span>
+          <div className="relative mt-2.5 flex items-baseline gap-2">
+            <span className="text-[34px] leading-none font-semibold tracking-tight">{adapter.activeLinks}</span>
+            <span className="text-xs font-mono text-cyan-100/60">/ {adapter.maxSimultaneousLinks} max</span>
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            {connectedAudioCount} audio · {adapter.activeLinks - connectedAudioCount} HID / BLE
+          <div className="relative mt-1.5 text-[11px] text-cyan-100/60">
+            {stats.connectedAudio} audio · {adapter.activeLinks - stats.connectedAudio} HID / BLE
           </div>
         </div>
 
-        <div className="pb-kpi-card pb-kpi-card--sync p-4 rounded-2xl border border-slate-200 dark:border-[#1F293D] bg-white dark:bg-[#0E1420]">
+        <div className="pb-kpi-card p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#10141d] hover:shadow-lg hover:shadow-slate-900/[0.04] dark:hover:shadow-black/30">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span>Audio Phase Delta</span>
             <Clock className={`w-4 h-4 ${sync.syncLocked ? 'text-emerald-500' : 'text-amber-500'}`} />
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
+          <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
             <span
-              className={`text-2xl font-bold font-mono ${
-                sync.syncLocked ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-500'
+              className={`text-[28px] leading-none font-semibold tracking-tight font-mono ${
+                sync.syncLocked ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
               }`}
             >
               {sync.maxPhaseErrorMs.toFixed(1)} ms
             </span>
-            <span className="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+            <span
+              className={`text-[10px] font-mono font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded-md border ${
+                sync.syncLocked
+                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
+                  : 'bg-amber-500/10 text-amber-600 dark:text-amber-300 border-amber-500/25'
+              }`}
+            >
               {sync.syncLocked ? 'Locked' : 'Drift'}
             </span>
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            Master clock target: <span className="font-mono">{sync.masterTargetLatencyMs.toFixed(0)} ms</span>
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+            Master clock target: <span className="font-mono text-slate-700 dark:text-slate-200">{sync.masterTargetLatencyMs.toFixed(0)} ms</span>
           </div>
         </div>
 
-        <div className="pb-kpi-card p-4 rounded-2xl border border-slate-200 dark:border-[#1F293D] bg-white dark:bg-[#0E1420]">
+        <div className="pb-kpi-card p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#10141d] hover:shadow-lg hover:shadow-slate-900/[0.04] dark:hover:shadow-black/30">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span>Radio Throughput</span>
-            <Zap className="w-4 h-4 text-blue-500" />
+            <Zap className="w-4 h-4 text-sky-500" />
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono text-slate-900 dark:text-white">
+          <div className="mt-2.5 flex items-baseline gap-2">
+            <span className="text-[28px] leading-none font-semibold tracking-tight font-mono text-slate-900 dark:text-white">
               {adapter.totalBitrateKbps}
             </span>
             <span className="text-xs font-mono text-slate-500">kbps</span>
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            Airtime utilization: <span className="font-mono">{adapter.piconetLoadPct}%</span>
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+            Airtime utilization: <span className="font-mono text-slate-700 dark:text-slate-200">{Math.min(100, adapter.piconetLoadPct)}%</span>
           </div>
         </div>
 
-        <div className="pb-kpi-card pb-kpi-card--action p-4 rounded-2xl border border-slate-200 dark:border-[#1F293D] bg-white dark:bg-[#0E1420] flex flex-col justify-between">
+        <div className="pb-kpi-card p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-gradient-to-br from-slate-50 to-slate-100/60 dark:from-white/[0.045] dark:to-white/[0.02] flex flex-col justify-between">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-medium">
             <span>Audio alignment</span>
             <Clock className="w-4 h-4" />
           </div>
-          <div className="mt-2 text-sm font-medium text-slate-800 dark:text-slate-100">{sync.syncLocked ? 'All outputs are aligned' : 'Fine-tune your outputs'}</div>
+          <div className="mt-2 text-sm font-medium text-slate-800 dark:text-slate-100">
+            {sync.syncLocked ? 'All outputs are aligned' : 'Fine-tune your outputs'}
+          </div>
           <div className="mt-2.5 flex items-center gap-2">
             <button
               onClick={onAutoAlign}
-              className="flex-1 px-3 py-1.5 rounded-lg bg-[#1c1c1c] hover:bg-[#333] text-white font-semibold text-xs cursor-pointer"
+              className="flex-1 px-3 py-2 rounded-xl bg-slate-900 dark:bg-white hover:opacity-85 text-white dark:text-slate-950 font-semibold text-xs cursor-pointer"
             >
               Align now
             </button>
             <button
               onClick={onOpenSyncStudio}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#363d38] text-slate-700 dark:text-slate-200 hover:bg-[#ededed] dark:hover:bg-[#292f2b] text-xs font-medium cursor-pointer"
+              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-white/[0.12] text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-white/[0.06] text-xs font-medium cursor-pointer"
             >
               Studio
             </button>
@@ -263,7 +321,7 @@ export function DeviceGrid({
       </div>
 
       {/* Multi-Device Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5">
         {filteredDevices.map((dev) => {
           const isSelected = selectedSet.has(dev.id);
           const isConnecting =
@@ -330,7 +388,7 @@ export function DeviceGrid({
                   <button
                     onClick={() => onUpdateDevice(dev.id, { favorite: !dev.favorite })}
                     title={dev.favorite ? 'Remove favorite' : 'Mark as favorite'}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-100 dark:hover:bg-[#182133] transition-colors cursor-pointer"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-100 dark:hover:bg-[#ition-colors cursor-pointer"
                   >
                     <Star className={`w-3.5 h-3.5 ${dev.favorite ? 'fill-amber-400 text-amber-400' : ''}`} />
                   </button>
@@ -463,6 +521,56 @@ export function DeviceGrid({
           );
         })}
       </div>
+
+      {/* Empty states — never leave the hub as a mysterious blank grid */}
+      {filteredDevices.length === 0 && (
+        <div className="pb-pop-in rounded-2xl border border-dashed border-slate-300 dark:border-white/[0.12] bg-white/60 dark:bg-white/[0.02] px-6 py-14 text-center">
+          {devices.length === 0 ? (
+            <>
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-cyan-500/10 border border-cyan-400/25 flex items-center justify-center">
+                <BluetoothOff className="w-6 h-6 text-cyan-500" />
+              </div>
+              <h3 className="mt-4 text-sm font-semibold text-slate-900 dark:text-white">No devices in range yet</h3>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
+                {adapter.powered
+                  ? 'Run a scan to discover nearby Bluetooth headphones, speakers and BLE peripherals.'
+                  : 'Bluetooth is powered off. Turn the radio on from the header, then scan.'}
+              </p>
+              {adapter.powered && onScanDevices && (
+                <button
+                  onClick={onScanDevices}
+                  className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                >
+                  <Radar className="w-3.5 h-3.5" /> Scan for devices
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-slate-100 dark:bg-white/[0.04] border border-slate-200 dark:border-white/[0.08] flex items-center justify-center">
+                <SearchX className="w-6 h-6 text-slate-400" />
+              </div>
+              <h3 className="mt-4 text-sm font-semibold text-slate-900 dark:text-white">No devices match this view</h3>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                {query.trim()
+                  ? `Nothing matches “${query.trim()}”. Try a different name, MAC or codec.`
+                  : 'No devices in this filter yet.'}
+              </p>
+              {(query.trim() || filter !== 'all') && (
+                <button
+                  onClick={() => {
+                    setQuery('');
+                    setFilter('all');
+                  }}
+                  className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 dark:border-white/[0.12] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] cursor-pointer"
+                >
+                  Clear search & filters
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Floating Multi-Connect Action Dock */}
       {selectedIds.length > 0 && (

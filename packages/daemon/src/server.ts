@@ -1,14 +1,15 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { DriverMode, ServerEvent } from '@polyblue/shared';
 import { PolyBlueEngine } from './engine/connection-manager.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { moduleDir } from './dirname.js';
+
+const __dirname = moduleDir(import.meta.url);
 
 export interface ServerOptions {
   host?: string;
@@ -33,8 +34,27 @@ function asyncRoute(fn: (req: Request, res: Response, next: NextFunction) => Pro
 }
 
 function paramStr(value: string | string[] | undefined): string {
+  // Express has already URL-decoded route params. Decoding again corrupts
+  // ids containing literal '%' sequences and throws URIError on malformed
+  // input, so take the param as-is.
   const raw = Array.isArray(value) ? value[0] : value;
-  return decodeURIComponent(raw ?? '');
+  return raw ?? '';
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === 'localhost' || host === '::1' || host === '[::1]') return true;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 127 || a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+  // LAN mDNS / router hostnames on the local network.
+  return host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.home');
 }
 
 function parseDeviceIdArray(raw: unknown): string[] {
@@ -59,8 +79,38 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
   await engine.initialize();
 
   const app = express();
-  app.use(cors());
+  // Restrict CORS to same-host / loopback / private-LAN origins. The previous
+  // wide-open cors() let any website the user visited call the local daemon.
+  // Native clients (curl, CLI, desktop shell) send no Origin and pass through.
+  app.use(
+    cors((req, callback) => {
+      const origin = req.headers.origin;
+      if (!origin) {
+        callback(null, { origin: true });
+        return;
+      }
+      let allowed = false;
+      try {
+        const url = new URL(origin);
+        const reqHost = (req.headers.host ?? '').split(':')[0];
+        allowed = url.hostname === reqHost || isPrivateOrLoopbackHost(url.hostname);
+      } catch {
+        allowed = false;
+      }
+      callback(null, { origin: allowed });
+    })
+  );
   app.use(express.json({ limit: '1mb' }));
+
+  // Basic hardening + never cache API responses.
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (req.path.startsWith('/api')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
 
   // Enforce LAN Companion Remote access setting (always permits localhost & local reverse proxies)
   app.use((req, res, next) => {
@@ -288,8 +338,18 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
 
   // ---- Production UI Static Serving ----
   if (options?.serveUi !== false) {
-    const uiDist = path.resolve(__dirname, '../../ui/dist');
-    if (fs.existsSync(uiDist)) {
+    // Resolve the built UI across layouts: repo dev (packages/ui/dist),
+    // the Electron shell (POLYBLUE_UI_DIR / resources/ui/dist), and a
+    // bundled single-file daemon.
+    const candidates = [
+      process.env.POLYBLUE_UI_DIR,
+      path.resolve(__dirname, '../../ui/dist'),
+      path.resolve(__dirname, '../ui/dist'),
+      path.resolve(__dirname, '../../../ui/dist'),
+      path.resolve((process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? '', 'ui/dist')
+    ].filter((candidate): candidate is string => Boolean(candidate));
+    const uiDist = candidates.find((candidate) => fs.existsSync(path.join(candidate, 'index.html')));
+    if (uiDist) {
       app.use(express.static(uiDist));
       app.get('*', (req, res, next) => {
         if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
@@ -301,15 +361,40 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
     }
   }
 
-  // Error handler
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    res.status(400).json({ error: err.message || 'Internal daemon error' });
+  // Error handler — preserve useful status codes instead of 400-for-everything.
+  app.use((err: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const message = err.message || 'Internal daemon error';
+    const status =
+      typeof err.status === 'number' && err.status >= 400 && err.status < 600
+        ? err.status
+        : /not found/i.test(message)
+          ? 404
+          : 400;
+    res.status(status).json({ error: message });
   });
 
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
 
+  // Heartbeat: ping clients every 30s and terminate sockets that stop
+  // ponging, so dead tabs/phones don't linger in wss.clients forever.
+  const aliveSockets = new WeakSet<WebSocket>();
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      if (!aliveSockets.has(client)) {
+        client.terminate();
+        continue;
+      }
+      aliveSockets.delete(client);
+      client.ping();
+    }
+  }, 30_000);
+  heartbeat.unref?.();
+
   wss.on('connection', async (socket: WebSocket, req) => {
+    aliveSockets.add(socket);
+    socket.on('pong', () => aliveSockets.add(socket));
     if (!engine.getSettings().lanRemoteEnabled && !isLoopbackAddress(req.socket.remoteAddress)) {
       socket.close(1008, 'LAN Companion Remote disabled');
       return;
@@ -349,8 +434,12 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
     wss,
     port: boundPort,
     close: async () => {
+      clearInterval(heartbeat);
       engine.off('event', onEngineEvent);
       await engine.shutdown();
+      for (const client of wss.clients) {
+        client.terminate();
+      }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }

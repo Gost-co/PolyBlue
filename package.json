@@ -24,9 +24,10 @@
     "start": "npm --workspace=@polyblue/daemon run start",
     "cli": "npm --workspace=@polyblue/cli run start --",
     "desktop": "npm --workspace=@polyblue/desktop run start",
-    "typecheck": "npm run build:shared && npm --workspace=@polyblue/shared run typecheck && npm --workspace=@polyblue/daemon run typecheck && npm --workspace=@polyblue/cli run typecheck && npm --workspace=@polyblue/ui run typecheck",
+    "typecheck": "npm run build:shared && npm --workspace=@polyblue/shared run typecheck && npm --workspace=@polyblue/daemon run typecheck && npm --workspace=@polyblue/cli run typecheck && npm --workspace=@polyblue/ui run typecheck && npm run check:desktop",
     "test": "npm run build:shared && npm --workspace=@polyblue/shared run test && npm --workspace=@polyblue/daemon run test",
-    "clean": "rm -rf packages/*/dist"
+    "clean": "rm -rf packages/*/dist",
+    "check:desktop": "node --check packages/desktop/main.js && node --check packages/desktop/preload.js"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

@@ -259,6 +259,15 @@ export function GroupsPanel({
       )}
 
       {/* Scene Cards */}
+      {groups.length === 0 && (
+        <div className="pb-pop-in rounded-2xl border border-dashed border-slate-300 dark:border-white/[0.12] bg-white/60 dark:bg-white/[0.02] px-6 py-12 text-center">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">No scenes yet</h3>
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
+            Create your first scene above — pick the devices that belong together and PolyBlue will launch them in
+            parallel with saved routing, volumes and sync offsets.
+          </p>
+        </div>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         {groups.map((group) => (
           <div

@@ -3,6 +3,8 @@ node_modules/
 
 # Build outputs
 dist/
+dist-daemon/
+rust/target/
 build/
 out/
 release/

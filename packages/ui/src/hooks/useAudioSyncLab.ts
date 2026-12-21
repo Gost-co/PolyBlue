@@ -185,6 +185,15 @@ export function useAudioSyncLab(devices: BluetoothDevice[], syncEnabled: boolean
       env.connect(bus);
       osc.start(now);
       osc.stop(now + 0.055);
+      // Release the one-shot graph promptly instead of relying on GC timing.
+      osc.addEventListener(
+        'ended',
+        () => {
+          osc.disconnect();
+          env.disconnect();
+        },
+        { once: true }
+      );
     } else if (mode === 'groove') {
       const notes = [261.63, 329.63, 392.0, 523.25, 392.0, 329.63, 293.66, 349.23];
       const freq = notes[step % notes.length];
@@ -207,6 +216,15 @@ export function useAudioSyncLab(devices: BluetoothDevice[], syncEnabled: boolean
       env.connect(bus);
       osc.start(now);
       osc.stop(now + 0.26);
+      osc.addEventListener(
+        'ended',
+        () => {
+          osc.disconnect();
+          filter.disconnect();
+          env.disconnect();
+        },
+        { once: true }
+      );
     }
   }, []);
 

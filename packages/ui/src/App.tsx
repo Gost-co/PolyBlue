@@ -1,26 +1,52 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Bluetooth, CheckCircle2, Info, X } from 'lucide-react';
+import type { BluetoothDevice } from '@polyblue/shared';
 import { CommandPalette } from './components/CommandPalette';
 import { DeviceGrid } from './components/DeviceGrid';
-import { DiagnosticsPanel } from './components/DiagnosticsPanel';
-import { GroupsPanel } from './components/GroupsPanel';
 import { Header } from './components/Header';
 import { InspectorDrawer } from './components/InspectorDrawer';
-import { RadarView } from './components/RadarView';
-import { Sidebar, type NavTab } from './components/Sidebar';
-import { SyncStudio } from './components/SyncStudio';
+import { Sidebar, NAV_ITEMS, type NavTab } from './components/Sidebar';
 import { usePolyBlue } from './hooks/usePolyBlue';
 import { useWebBluetooth } from './hooks/useWebBluetooth';
+import type { DevicePatch } from './hooks/usePolyBlue';
 
-function readStoredTheme(): boolean {
-  try {
-    const saved = window.localStorage.getItem('polyblue:theme');
-    if (saved === 'light') return false;
-    if (saved === 'dark') return true;
-  } catch {
-    // Ignore storage restriction
+// Heavyweight workspaces load on demand so the first paint stays light and the
+// Devices hub (the default tab) never pays for canvas/EQ/diagnostics code.
+const SyncStudio = lazy(() =>
+  import('./components/SyncStudio').then((m) => ({ default: m.SyncStudio }))
+);
+const RadarView = lazy(() => import('./components/RadarView').then((m) => ({ default: m.RadarView })));
+const GroupsPanel = lazy(() =>
+  import('./components/GroupsPanel').then((m) => ({ default: m.GroupsPanel }))
+);
+const DiagnosticsPanel = lazy(() =>
+  import('./components/DiagnosticsPanel').then((m) => ({ default: m.DiagnosticsPanel }))
+);
+
+function readInitialTheme(): boolean {
+  // The inline boot script in index.html has already applied the correct class.
+  if (typeof document !== 'undefined') {
+    return document.documentElement.classList.contains('dark');
   }
-  return false;
+  try {
+    return window.localStorage.getItem('polyblue:theme') !== 'light';
+  } catch {
+    return true;
+  }
+}
+
+function TabFallback() {
+  return (
+    <div className="space-y-4" aria-busy="true" aria-label="Loading workspace">
+      <div className="pb-skeleton h-9 w-64 rounded-xl" />
+      <div className="pb-skeleton h-56 rounded-2xl" />
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+        <div className="pb-skeleton h-36 rounded-2xl" />
+        <div className="pb-skeleton h-36 rounded-2xl" />
+        <div className="pb-skeleton h-36 rounded-2xl" />
+      </div>
+    </div>
+  );
 }
 
 export function App() {
@@ -28,7 +54,7 @@ export function App() {
   const webBt = useWebBluetooth(pb.registerExternalDevice);
 
   const [activeTab, setActiveTab] = useState<NavTab>('devices');
-  const [darkMode, setDarkMode] = useState<boolean>(readStoredTheme);
+  const [darkMode, setDarkMode] = useState<boolean>(readInitialTheme);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [inspectedDeviceId, setInspectedDeviceId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -36,6 +62,7 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
+    document.documentElement.style.colorScheme = darkMode ? 'dark' : 'light';
     try {
       window.localStorage.setItem('polyblue:theme', darkMode ? 'dark' : 'light');
     } catch {
@@ -43,38 +70,92 @@ export function App() {
     }
   }, [darkMode]);
 
-  // Prune stale selectedIds if a device is forgotten/removed
+  // Keep range-slider fill (--pb-fill) in sync so tracks read as premium
+  // progress-style sliders instead of flat grey bars. Runs after every
+  // render (slider count is small) so server-driven value changes — not
+  // just local input events — are reflected immediately.
   useEffect(() => {
-    if (!pb.snapshot || selectedIds.length === 0) return;
-    const validIds = new Set(pb.snapshot.devices.map((d) => d.id));
+    document.querySelectorAll<HTMLInputElement>('input[type="range"].pb-slider').forEach((el) => {
+      const min = Number(el.min) || 0;
+      const max = Number(el.max) || 100;
+      const pct = max > min ? ((Number(el.value) - min) / (max - min)) * 100 : 0;
+      el.style.setProperty('--pb-fill', `${Math.max(0, Math.min(100, pct))}%`);
+    });
+  });
+
+  // Prune stale selections when devices disappear (forgotten / out of range).
+  const deviceIdsKey = useMemo(
+    () => (pb.snapshot ? pb.snapshot.devices.map((d) => d.id).join('|') : ''),
+    [pb.snapshot]
+  );
+  useEffect(() => {
+    if (!deviceIdsKey || selectedIds.length === 0) return;
+    const valid = new Set(deviceIdsKey.split('|'));
     setSelectedIds((prev) => {
-      const next = prev.filter((id) => validIds.has(id));
+      const next = prev.filter((id) => valid.has(id));
       return next.length === prev.length ? prev : next;
     });
-  }, [pb.snapshot, selectedIds.length]);
+    // deviceIdsKey already encodes the device list identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deviceIdsKey]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((open) => !open);
+        return;
+      }
+      // Number shortcuts 1–5 switch workspaces (ignored while typing).
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+      const index = Number.parseInt(e.key, 10) - 1;
+      if (index >= 0 && index < NAV_ITEMS.length) {
+        setActiveTab(NAV_ITEMS[index].id);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }, []);
+
+  const inspectDevice = useCallback((dev: BluetoothDevice) => setInspectedDeviceId(dev.id), []);
+  const toggleTheme = useCallback(() => setDarkMode((d) => !d), []);
+  const saveSelectionAsGroup = useCallback((ids: string[]) => {
+    setGroupDraftIds(ids);
+    setSelectedIds([]);
+    setActiveTab('groups');
+  }, []);
+
   if (!pb.snapshot) {
     return (
-      <div className="min-h-screen bg-[#080B11] text-slate-200 flex items-center justify-center p-6">
-        <div className="text-center space-y-3 max-w-sm">
-          <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 border border-cyan-500/35 flex items-center justify-center mx-auto">
-            <Bluetooth className="w-6 h-6 text-cyan-400 animate-pulse" />
+      <div className="pb-shell-bg min-h-dvh text-slate-200 flex items-center justify-center p-6">
+        <div className="text-center space-y-3 max-w-sm pb-fade-up">
+          <div className="w-14 h-14 rounded-[18px] bg-cyan-500/10 border border-cyan-400/25 flex items-center justify-center mx-auto shadow-[0_0_36px_rgb(56_189_248/0.2)]">
+            <Bluetooth className="w-7 h-7 text-cyan-400 animate-pulse" />
           </div>
-          <h1 className="text-base font-semibold">Connecting to PolyBlue Engine...</h1>
-          <p className="text-xs text-slate-400">
-            Initializing Bluetooth controller telemetry and zero-drift audio clock sync.
+          <h1 className="text-base font-semibold text-slate-900 dark:text-white">Connecting to PolyBlue Engine…</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Initializing Bluetooth controller telemetry and the zero-drift audio clock sync.
           </p>
+          <div className="flex justify-center gap-1.5 pt-1">
+            {[0, 1, 2].map((i) => (
+              <span
+                key={i}
+                className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-bounce"
+                style={{ animationDelay: `${i * 140}ms` }}
+              />
+            ))}
+          </div>
           {pb.errorBanner && (
             <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-300">
               {pb.errorBanner}
@@ -87,144 +168,146 @@ export function App() {
 
   const snapshot = pb.snapshot;
   const inspectedDevice = inspectedDeviceId
-    ? snapshot.devices.find((d) => d.id === inspectedDeviceId) ?? null
+    ? (snapshot.devices.find((d) => d.id === inspectedDeviceId) ?? null)
     : null;
 
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
+  const updateDevice = useCallback(
+    (id: string, patch: DevicePatch) => pb.updateDevice(id, patch),
+    [pb.updateDevice]
+  );
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#080B11] text-slate-900 dark:text-slate-100 transition-colors duration-200">
-      <Header
+    <div className="pb-shell-bg h-dvh flex flex-col lg:flex-row overflow-hidden text-slate-900 dark:text-slate-100">
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
         snapshot={snapshot}
-        wsConnected={pb.wsConnected}
-        darkMode={darkMode}
-        onToggleTheme={() => setDarkMode((d) => !d)}
-        onTogglePower={() => void pb.setAdapterPower(!snapshot.adapter.powered)}
-        onToggleScan={() => void (snapshot.adapter.discovering ? pb.stopScan() : pb.startScan(8000))}
-        onAutoAlign={() => void pb.autoAlignAll()}
-        onWebBluetooth={() => void webBt.requestRealBleDevice()}
-        webBtSupported={webBt.supported}
-        webBtPairing={webBt.pairing}
-        onOpenCommandPalette={() => setPaletteOpen(true)}
+        logs={pb.logs}
+        onActivateGroup={(id) => void pb.activateGroup(id, true)}
       />
 
-      <div className="flex-1 flex flex-col lg:flex-row min-h-0">
-        <Sidebar
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
+      <div className="order-1 lg:order-2 flex-1 min-w-0 min-h-0 flex flex-col">
+        <Header
           snapshot={snapshot}
-          logs={pb.logs}
-          onActivateGroup={(id) => void pb.activateGroup(id, true)}
+          wsConnected={pb.wsConnected}
+          darkMode={darkMode}
+          activeTab={activeTab}
+          onToggleTheme={toggleTheme}
+          onTogglePower={() => void pb.setAdapterPower(!snapshot.adapter.powered)}
+          onToggleScan={() => void (snapshot.adapter.discovering ? pb.stopScan() : pb.startScan(8000))}
+          onAutoAlign={() => void pb.autoAlignAll()}
+          onWebBluetooth={() => void webBt.requestRealBleDevice()}
+          webBtSupported={webBt.supported}
+          webBtPairing={webBt.pairing}
+          onOpenCommandPalette={() => setPaletteOpen(true)}
         />
 
-        <main className="flex-1 min-w-0 p-4 lg:p-6 overflow-y-auto">
-          {/* Status / Error Banners */}
-          {pb.errorBanner && (
-            <div className="pb-fade-up mb-4 px-4 py-3 rounded-xl border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{pb.errorBanner}</span>
+        <main className="flex-1 min-h-0 min-w-0 overflow-y-auto p-4 lg:p-6">
+          <div className="mx-auto w-full max-w-[1440px]">
+            {pb.errorBanner && (
+              <div className="pb-fade-up mb-4 px-4 py-3 rounded-xl border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{pb.errorBanner}</span>
+                </div>
+                <button
+                  onClick={pb.clearError}
+                  aria-label="Dismiss error"
+                  className="p-1 hover:opacity-75 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <button
-                onClick={pb.clearError}
-                aria-label="Dismiss error"
-                className="p-1 hover:opacity-75 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
+            )}
 
-          {webBt.statusMessage && (
-            <div className="pb-fade-up mb-4 px-4 py-3 rounded-xl border border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300 text-xs flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{webBt.statusMessage}</span>
+            {webBt.statusMessage && (
+              <div className="pb-fade-up mb-4 px-4 py-3 rounded-xl border border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300 text-xs flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{webBt.statusMessage}</span>
+                </div>
+                <button
+                  onClick={webBt.clearStatus}
+                  aria-label="Dismiss status"
+                  className="p-1 hover:opacity-75 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <button
-                onClick={webBt.clearStatus}
-                aria-label="Dismiss status"
-                className="p-1 hover:opacity-75 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+            )}
+
+            <div key={activeTab} className="pb-fade-up">
+              {activeTab === 'devices' && (
+                <DeviceGrid
+                  snapshot={snapshot}
+                  selectedIds={selectedIds}
+                  onToggleSelect={toggleSelect}
+                  onSelectIds={setSelectedIds}
+                  onConnectMany={(ids) => void pb.connectMany(ids)}
+                  onDisconnectMany={(ids) => void pb.disconnectMany(ids)}
+                  onUpdateDevice={updateDevice}
+                  onInspectDevice={inspectDevice}
+                  onAutoAlign={() => void pb.autoAlignAll()}
+                  onSaveSelectionAsGroup={saveSelectionAsGroup}
+                  onOpenSyncStudio={() => setActiveTab('sync')}
+                  onScanDevices={() => void pb.startScan(8000)}
+                />
+              )}
+
+              <Suspense fallback={<TabFallback />}>
+                {activeTab === 'sync' && (
+                  <SyncStudio
+                    snapshot={snapshot}
+                    onUpdateSync={pb.updateSync}
+                    onAutoAlign={() => void pb.autoAlignAll()}
+                    onUpdateDevice={updateDevice}
+                    onConnectMany={(ids) => void pb.connectMany(ids)}
+                  />
+                )}
+
+                {activeTab === 'radar' && (
+                  <RadarView
+                    snapshot={snapshot}
+                    onInspectDevice={inspectDevice}
+                    onConnectMany={(ids) => void pb.connectMany(ids)}
+                    onDisconnectMany={(ids) => void pb.disconnectMany(ids)}
+                  />
+                )}
+
+                {activeTab === 'groups' && (
+                  <GroupsPanel
+                    snapshot={snapshot}
+                    initialDraftIds={groupDraftIds}
+                    onClearDraft={() => setGroupDraftIds([])}
+                    onActivateGroup={(id, exclusive) => void pb.activateGroup(id, exclusive)}
+                    onCreateGroup={(payload) => void pb.createGroup(payload)}
+                    onDeleteGroup={(id) => void pb.deleteGroup(id)}
+                  />
+                )}
+
+                {activeTab === 'diagnostics' && (
+                  <DiagnosticsPanel
+                    snapshot={snapshot}
+                    darkMode={darkMode}
+                    onToggleTheme={toggleTheme}
+                    onUpdateSettings={pb.updateSettings}
+                    onUpdateSync={pb.updateSync}
+                    onExportConfig={pb.exportConfig}
+                    onImportConfig={pb.importConfig}
+                    onResetConfig={pb.resetConfig}
+                  />
+                )}
+              </Suspense>
             </div>
-          )}
-
-          <div key={activeTab} className="pb-fade-up">
-            {activeTab === 'devices' && (
-              <DeviceGrid
-                snapshot={snapshot}
-                selectedIds={selectedIds}
-                onToggleSelect={toggleSelect}
-                onSelectIds={setSelectedIds}
-                onConnectMany={(ids) => void pb.connectMany(ids)}
-                onDisconnectMany={(ids) => void pb.disconnectMany(ids)}
-                onUpdateDevice={(id, patch) => pb.updateDevice(id, patch)}
-                onInspectDevice={(dev) => setInspectedDeviceId(dev.id)}
-                onAutoAlign={() => void pb.autoAlignAll()}
-                onSaveSelectionAsGroup={(ids) => {
-                  setGroupDraftIds(ids);
-                  setSelectedIds([]);
-                  setActiveTab('groups');
-                }}
-                onOpenSyncStudio={() => setActiveTab('sync')}
-              />
-            )}
-
-            {activeTab === 'sync' && (
-              <SyncStudio
-                snapshot={snapshot}
-                onUpdateSync={(patch) => pb.updateSync(patch)}
-                onAutoAlign={() => void pb.autoAlignAll()}
-                onUpdateDevice={(id, patch) => pb.updateDevice(id, patch)}
-                onConnectMany={(ids) => void pb.connectMany(ids)}
-              />
-            )}
-
-            {activeTab === 'radar' && (
-              <RadarView
-                snapshot={snapshot}
-                onInspectDevice={(dev) => setInspectedDeviceId(dev.id)}
-                onConnectMany={(ids) => void pb.connectMany(ids)}
-                onDisconnectMany={(ids) => void pb.disconnectMany(ids)}
-              />
-            )}
-
-            {activeTab === 'groups' && (
-              <GroupsPanel
-                snapshot={snapshot}
-                initialDraftIds={groupDraftIds}
-                onClearDraft={() => setGroupDraftIds([])}
-                onActivateGroup={(id, exclusive) => void pb.activateGroup(id, exclusive)}
-                onCreateGroup={(payload) => void pb.createGroup(payload)}
-                onDeleteGroup={(id) => void pb.deleteGroup(id)}
-              />
-            )}
-
-            {activeTab === 'diagnostics' && (
-              <DiagnosticsPanel
-                snapshot={snapshot}
-                darkMode={darkMode}
-                onToggleTheme={() => setDarkMode((d) => !d)}
-                onUpdateSettings={(patch) => pb.updateSettings(patch)}
-                onUpdateSync={(patch) => pb.updateSync(patch)}
-                onExportConfig={pb.exportConfig}
-                onImportConfig={pb.importConfig}
-                onResetConfig={pb.resetConfig}
-              />
-            )}
           </div>
         </main>
       </div>
 
-      {/* Crisp Action Toast */}
       {pb.toast && (
         <div
           key={pb.toast.id}
-          className="pb-pop-in fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-[#24324D] bg-white/95 dark:bg-[#0E1626]/95 text-xs font-medium text-slate-800 dark:text-slate-100 shadow-xl backdrop-blur-xl"
+          role="status"
+          className="pb-pop-in fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white/95 dark:bg-[#12161f]/95 text-xs font-medium text-slate-800 dark:text-slate-100 shadow-2xl backdrop-blur-xl max-w-[92vw]"
         >
           {pb.toast.tone === 'success' ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
@@ -237,7 +320,7 @@ export function App() {
           <button
             onClick={pb.clearToast}
             aria-label="Dismiss notification"
-            className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+            className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -253,7 +336,7 @@ export function App() {
           setInspectedDeviceId(null);
           void pb.removeDevice(id);
         }}
-        onUpdate={(id, patch) => pb.updateDevice(id, patch)}
+        onUpdate={updateDevice}
       />
 
       <CommandPalette
@@ -261,7 +344,7 @@ export function App() {
         onClose={() => setPaletteOpen(false)}
         snapshot={snapshot}
         onSelectTab={setActiveTab}
-        onToggleTheme={() => setDarkMode((d) => !d)}
+        onToggleTheme={toggleTheme}
         onScan={() => void pb.startScan(8000)}
         onAutoAlign={() => void pb.autoAlignAll()}
         onConnectMany={(ids) => void pb.connectMany(ids)}

@@ -56,6 +56,29 @@ export function RadarView({ snapshot, onInspectDevice, onConnectMany, onDisconne
     let currentSpeed = 0.75;
     const smoothNorm = new Map<string, number>();
 
+    // Cache CSS size via ResizeObserver — no per-frame layout reads at 60fps.
+    let cssW = canvas.clientWidth;
+    let cssH = canvas.clientHeight;
+    const applySize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.floor(cssW * dpr));
+      const targetH = Math.max(1, Math.floor(cssH * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    };
+    const resizeObserver = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) {
+        cssW = rect.width;
+        cssH = rect.height;
+        applySize();
+      }
+    });
+    resizeObserver.observe(canvas);
+    applySize();
+
     const draw = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
       lastNow = now;
@@ -69,13 +92,6 @@ export function RadarView({ snapshot, onInspectDevice, onConnectMany, onDisconne
       sweepAngle = (sweepAngle + dt * currentSpeed) % (Math.PI * 2);
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(1, Math.floor(rect.width * dpr));
-      const targetH = Math.max(1, Math.floor(rect.height * dpr));
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
 
       const w = canvas.width;
       const h = canvas.height;
@@ -208,7 +224,10 @@ export function RadarView({ snapshot, onInspectDevice, onConnectMany, onDisconne
     };
 
     rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      resizeObserver.disconnect();
+    };
   }, []);
 
   const findNearestTarget = (e: React.MouseEvent<HTMLCanvasElement>): HitTarget | null => {
@@ -259,7 +278,9 @@ export function RadarView({ snapshot, onInspectDevice, onConnectMany, onDisconne
             onMouseMove={(e) => {
               const hit = findNearestTarget(e);
               hoveredIdRef.current = hit?.device.id ?? null;
-              setHoveredDeviceName(hit ? `${hit.device.alias || hit.device.name} (${hit.device.rssi} dBm)` : null);
+              const label = hit ? `${hit.device.alias || hit.device.name} (${hit.device.rssi} dBm)` : null;
+              // Avoid a React re-render for every pixel of mouse travel.
+              setHoveredDeviceName((prev) => (prev === label ? prev : label));
             }}
             onMouseLeave={() => {
               hoveredIdRef.current = null;

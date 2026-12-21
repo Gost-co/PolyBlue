@@ -5,8 +5,33 @@ All notable changes to PolyBlue are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Added a complete single-binary Rust port of the daemon and CLI under `rust/` (std-only, zero external crates): byte-compatible REST + WebSocket API on `:4720`, virtual/native (BlueZ+PipeWire, WinRT/WASAPI, CoreAudio) drivers, the same zero-drift sync engine and persistence, and the `polyblue` CLI commands. The React UI build is served as static assets by the Rust binary (`POLYBLUE_UI_DIR` overridable). The TypeScript implementation remains in `packages/` as the reference implementation.
 - Added `docs/SECTIONS.md`, an in-depth guide to every Studio section, its controls, state flow, persistence model, and recommended workflows.
 - Linked the new Studio section guide from the README "About Every Studio Section" overview.
+- Redesigned the desktop app shell: dark-first premium Studio chrome (glass sidebar with brand, quick scenes, RF load meter and engine stream; slim toolbar with live sync pill), gradient Devices hero/KPIs, skeleton tab loading, keyboard shortcuts `1–5`, and proper empty states across Devices, Scenes, and Sync workspaces.
+- Rewrote the Electron desktop shell: single-instance lock, real tray icon with menu (Open / Auto-Align / Quit), daemon supervision with automatic restart, navigation guards, sandboxed renderer, and a packaged layout that bundles the daemon (single-file esbuild build) plus the built UI as extra resources so packaged Windows/macOS/Linux builds actually launch.
+- Added generated app/tray icons under `packages/desktop/assets/` and wired them into electron-builder.
+- Added daemon HTTP hardening tests and an atomic-write persistence test (22 tests total, up from 17).
+
+### Changed
+- Replaced the fragile monochrome CSS override layer (attribute selectors forcing every accent/status colour to grey) with a semantic design-token system (`--pb-*` variables, proper light/dark themes, accent-filled sliders, themed focus rings and scrollbars). Status colours (locked/drift/error) are now distinguishable again.
+- Code-split the UI: Sync Studio, RF Radar, Scenes, and Settings load lazily per tab, and React/icons ship as separate vendor chunks instead of one 375 kB bundle.
+- Canvas oscilloscope and radar now cache their size with `ResizeObserver` instead of calling `getBoundingClientRect()` every animation frame.
+- Device hub derives all counts in a single memoized pass and selects connect/disconnect batches via a lookup map instead of repeated `find()` scans.
+- Daemon applies linked master-volume and scene member updates in parallel instead of sequentially awaiting each native driver call; Linux telemetry inspects devices concurrently instead of one `bluetoothctl` process at a time.
+
+### Fixed
+- Fixed the Electron tray being invisible (`nativeImage.createEmpty()`), the embedded daemon being spawned through the Electron binary without `ELECTRON_RUN_AS_NODE` (which launched a second app instead of the daemon), and the packaged daemon path that could never resolve.
+- Fixed the theme flash-of-wrong-colour: `index.html` hard-coded `class="dark"` while the app defaulted to light. An inline boot script now applies the saved theme (dark by default) before first paint.
+- Fixed Settings toggle rows double-toggling: a `<label>` wrapping a `<button role="switch">` forwarded two clicks per press on the row text.
+- Fixed URL route params being decoded twice, corrupting ids containing `%` and throwing `URIError`.
+- Fixed state persistence truncating `state.json` on crash: writes are now atomic (temp file + rename), so a power loss can no longer wipe all saved prefs/scenes.
+- Fixed scene/group IDs colliding when created within the same millisecond (random suffix added).
+- Fixed the Command Palette hiding devices beyond the first 10 actions until searched for.
+- Fixed the Inspector alias field being reset by telemetry ticks while typing, and a leaked timer on unmount.
+- Fixed Web Audio calibration one-shot oscillators/filters never being disconnected.
+- Hardened the daemon HTTP server: CORS restricted to same-host/loopback/private-LAN origins (was wide open), `nosniff`/`Referrer-Policy` headers, `Cache-Control: no-store` on the API, correct 404 mapping for unknown devices, WebSocket ping/pong heartbeat with dead-client reaping, and client termination on shutdown.
+- Fixed the CLI exiting `0` on unknown commands and on partial multi-connect failures; both now exit non-zero so scripts/CI can detect them.
 
 ### Fixed
 - Fixed a fresh-clone failure where `npm run typecheck` and `npm test` could not resolve `@polyblue/shared` because the shared package was never built first; both scripts now build `@polyblue/shared` before checking/testing.

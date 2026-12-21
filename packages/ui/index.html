@@ -1,8 +1,22 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      // Apply the saved theme before first paint to avoid a flash of the wrong
+      // colour scheme. Default is the dark desktop theme.
+      (function () {
+        var dark = true;
+        try {
+          dark = window.localStorage.getItem('polyblue:theme') !== 'light';
+        } catch (e) {
+          dark = true;
+        }
+        document.documentElement.classList.toggle('dark', dark);
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      })();
+    </script>
     <title>PolyBlue — Connect Multiple Bluetooth Devices Simultaneously with Zero Audio Delay</title>
     <meta
       name="description"
@@ -14,7 +28,7 @@
     />
     <meta name="robots" content="index, follow" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="PolyBlue — Simultaneous Multi-Device Bluetooth & Zero-Drift Audio Sync" />
+    <meta property="og:title" content="PolyBlue — Simultaneous Multi-Device Bluetooth & Zero-Drift Sync" />
     <meta
       property="og:description"
       content="Connect multiple Bluetooth headphones, speakers, and BLE peripherals at the same time on Windows, Linux, and macOS with 0.0 ms phase-locked audio synchronization."
@@ -26,7 +40,8 @@
       content="Open-source simultaneous multi-Bluetooth audio router, latency alignment engine, channel splitter, and RF proximity radar for Windows, Linux, and macOS."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="theme-color" content="#090B10" />
+    <meta name="theme-color" content="#080a0f" />
+    <meta name="color-scheme" content="dark light" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -44,7 +59,7 @@
       }
     </script>
   </head>
-  <body class="bg-[#090B10] text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

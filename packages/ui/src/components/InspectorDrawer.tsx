@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Battery,
   Check,
@@ -34,11 +34,20 @@ export function InspectorDrawer({
 }: InspectorDrawerProps) {
   const [aliasInput, setAliasInput] = useState(device?.alias ?? device?.name ?? '');
   const [aliasSaved, setAliasSaved] = useState(false);
+  const savedTimer = useRef<number | null>(null);
 
+  // Reset the draft only when a *different* device is opened — telemetry ticks
+  // must never clobber text the user is currently typing.
+  const openedDeviceId = device?.id ?? null;
   useEffect(() => {
     setAliasInput(device?.alias ?? device?.name ?? '');
     setAliasSaved(false);
-  }, [device?.id, device?.alias, device?.name]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openedDeviceId]);
+
+  useEffect(() => () => {
+    if (savedTimer.current) window.clearTimeout(savedTimer.current);
+  }, []);
 
   useEffect(() => {
     if (!device) return;

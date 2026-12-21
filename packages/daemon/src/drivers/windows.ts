@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   computePiconetBudget,
@@ -18,7 +17,9 @@ import {
 import type { BluetoothDriver, PhaseCallback } from './types.js';
 
 const execFileAsync = promisify(execFile);
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { moduleDir } from '../dirname.js';
+
+const __dirname = moduleDir(import.meta.url);
 
 function inferCategory(name: string): DeviceCategory {
   const lower = name.toLowerCase();

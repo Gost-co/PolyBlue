@@ -95,4 +95,17 @@ describe('StateStore profile sanitization', () => {
     const state = new StateStore(tempDir).get();
     expect(state.groups).toEqual([group]);
   });
+
+  it('writes state atomically (temp file + rename) and leaves no temp files behind', () => {
+    const store = new StateStore(tempDir);
+    store.get().settings.staggerPagingMs = 222;
+    store.save(true);
+
+    const files = fs.readdirSync(tempDir);
+    expect(files).toEqual(['state.json']);
+    const persisted = JSON.parse(fs.readFileSync(path.join(tempDir, 'state.json'), 'utf8')) as {
+      settings: { staggerPagingMs: number };
+    };
+    expect(persisted.settings.staggerPagingMs).toBe(222);
+  });
 });

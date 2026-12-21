@@ -1,0 +1,1305 @@
+//! HTTP + WebSocket daemon server (std-only), mirroring `server.ts`:
+//! same routes, CORS allowlist, hardening headers, LAN-remote gate, error
+//! mapping (404 for "not found", else 400), static UI serving with SPA
+//! fallback, and a 30s ping/pong WS heartbeat.
+
+use crate::engine::Engine;
+use crate::json::Json;
+use std::io::{BufReader, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const BODY_LIMIT: usize = 1_048_576;
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Binds the listener, prints the TS-parity startup lines, then serves forever.
+pub fn serve(engine: Arc<Engine>, host: &str, port: i64) -> Result<(), String> {
+    let listener = TcpListener::bind((host, port as u16))
+        .map_err(|e| format!("listen EADDRINUSE or permission error: {}", e))?;
+    let bound_port = listener.local_addr().map(|a| a.port() as i64).unwrap_or(port);
+
+    if let Ok(snap) = engine.get_snapshot() {
+        let driver = snap
+            .get("adapter")
+            .and_then(|a| a.get("driver"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let backend = snap
+            .get("adapter")
+            .and_then(|a| a.get("audioBackend"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let active_links = snap
+            .get("adapter")
+            .and_then(|a| a.get("activeLinks"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let locked = snap
+            .get("sync")
+            .and_then(|s| s.get("syncLocked"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        println!("[polyblue] daemon listening on http://{}:{}", host, bound_port);
+        println!("[polyblue] driver={} backend=\"{}\"", driver, backend);
+        println!(
+            "[polyblue] active_links={} sync_locked={}",
+            crate::domain::format_num(active_links),
+            locked
+        );
+    }
+
+    let ui_dir = resolve_ui_dir();
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let engine = Arc::clone(&engine);
+                let ui = ui_dir.clone();
+                std::thread::Builder::new()
+                    .name("polyblue-http".to_string())
+                    .spawn(move || handle_connection(stream, engine, ui))
+                    .ok();
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn resolve_ui_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("POLYBLUE_UI_DIR") {
+        if !dir.is_empty() {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("ui").join("dist"));
+            candidates.push(dir.join("ui"));
+            candidates.push(dir.join("..").join("ui").join("dist"));
+            candidates.push(dir.join("..").join("..").join("packages").join("ui").join("dist"));
+            candidates.push(
+                dir.join("..")
+                    .join("..")
+                    .join("..")
+                    .join("packages")
+                    .join("ui")
+                    .join("dist"),
+            );
+            candidates.push(dir.join("..").join("..").join("ui").join("dist"));
+        }
+    }
+    candidates.push(PathBuf::from("packages/ui/dist"));
+    candidates.push(PathBuf::from("ui/dist"));
+    candidates
+        .into_iter()
+        .find(|c| c.join("index.html").is_file())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP plumbing
+// ---------------------------------------------------------------------------
+
+struct Request {
+    method: String,
+    path: String,
+    http10: bool,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    body_too_large: bool,
+    remote: SocketAddr,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn keep_alive(&self) -> bool {
+        let conn = self.header("connection").unwrap_or("").to_lowercase();
+        if self.http10 {
+            conn.contains("keep-alive")
+        } else {
+            !conn.contains("close")
+        }
+    }
+}
+
+struct Response {
+    status: u16,
+    body: Vec<u8>,
+    content_type: Option<&'static str>,
+    extra_headers: Vec<(String, String)>,
+    force_close: bool,
+}
+
+impl Response {
+    fn json(status: u16, value: &Json) -> Response {
+        Response {
+            status,
+            body: value.to_string_compact().into_bytes(),
+            content_type: Some("application/json; charset=utf-8"),
+            extra_headers: Vec::new(),
+            force_close: false,
+        }
+    }
+
+    fn empty(status: u16) -> Response {
+        Response {
+            status,
+            body: Vec::new(),
+            content_type: None,
+            extra_headers: Vec::new(),
+            force_close: false,
+        }
+    }
+
+    fn error(status: u16, message: &str) -> Response {
+        let mut o = Json::new_obj();
+        o.obj_set("error", Json::str(message));
+        Response::json(status, &o)
+    }
+}
+
+fn status_error(message: &str) -> u16 {
+    if message.to_lowercase().contains("not found") {
+        404
+    } else {
+        400
+    }
+}
+
+fn read_line_limited(reader: &mut BufReader<TcpStream>) -> Option<String> {
+    let mut line = String::new();
+    let mut total = 0usize;
+    loop {
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                if line.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            Ok(_) => {
+                total += 1;
+                if total > 65536 {
+                    return None;
+                }
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0] as char);
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(line.trim_end_matches('\r').to_string())
+}
+
+fn read_exact_bytes(reader: &mut BufReader<TcpStream>, n: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    let mut filled = 0;
+    while filled < n {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return None,
+            Ok(k) => filled += k,
+            Err(_) => return None,
+        }
+    }
+    Some(buf)
+}
+
+fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let size_line = read_line_limited(reader)?;
+        let size_str = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        if size == 0 {
+            // Trailers until empty line.
+            loop {
+                let trailer = read_line_limited(reader)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if body.len() + size > BODY_LIMIT {
+            return None;
+        }
+        let chunk = read_exact_bytes(reader, size)?;
+        body.extend_from_slice(&chunk);
+        // trailing CRLF
+        let crlf = read_exact_bytes(reader, 2)?;
+        if crlf != b"\r\n" {
+            return None;
+        }
+    }
+    Some(body)
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>, remote: SocketAddr) -> Option<Request> {
+    // Skip leading empty lines (tolerated by RFC 9112).
+    let mut request_line = String::new();
+    for _ in 0..4 {
+        let line = read_line_limited(reader)?;
+        if !line.is_empty() {
+            request_line = line;
+            break;
+        }
+    }
+    if request_line.is_empty() {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let version = parts.next().unwrap_or("HTTP/1.0");
+    let http10 = version == "HTTP/1.0";
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        let line = read_line_limited(reader)?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.find(':') {
+            let name = line[..colon].trim().to_lowercase();
+            let value = line[colon + 1..].trim().to_string();
+            headers.push((name, value));
+        }
+        if headers.len() > 200 {
+            return None;
+        }
+    }
+
+    let path = target.split('?').next().unwrap_or("").to_string();
+    let path = if path.is_empty() { "/".to_string() } else { path };
+
+    let mut body = Vec::new();
+    let mut body_too_large = false;
+    let transfer_encoding = headers
+        .iter()
+        .find(|(k, _)| k == "transfer-encoding")
+        .map(|(_, v)| v.to_lowercase())
+        .unwrap_or_default();
+    if transfer_encoding.contains("chunked") {
+        match read_chunked_body(reader) {
+            Some(b) => body = b,
+            None => body_too_large = true,
+        }
+    } else if let Some(len_str) = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .map(|(_, v)| v.clone())
+    {
+        if let Ok(len) = len_str.parse::<usize>() {
+            if len > BODY_LIMIT {
+                body_too_large = true;
+            } else if len > 0 {
+                body = read_exact_bytes(reader, len)?;
+            }
+        }
+    }
+
+    Some(Request {
+        method,
+        path,
+        http10,
+        headers,
+        body,
+        body_too_large,
+        remote,
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 && i + 2 <= bytes.len().saturating_sub(1) {
+            let hex = &input[i + 1..i + 3];
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_loopback_remote(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.octets() == [127, 0, 0, 1],
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.to_ipv4_mapped()
+                    .map(|v4| v4.octets() == [127, 0, 0, 1])
+                    .unwrap_or(false)
+        }
+    }
+}
+
+fn is_private_or_loopback_host(hostname: &str) -> bool {
+    let host = hostname.to_lowercase();
+    if host == "localhost" || host == "::1" || host == "[::1]" {
+        return true;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        let a: u32 = parts[0].parse().unwrap_or(0);
+        let b: u32 = parts[1].parse().unwrap_or(0);
+        return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b));
+    }
+    host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".home")
+}
+
+fn origin_hostname(origin: &str) -> Option<String> {
+    let rest = origin.split("://").nth(1)?;
+    let authority = rest.split(|c| c == '/' || c == '?' || c == '#').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        Some(stripped[..end].to_string())
+    } else {
+        Some(host_port.split(':').next()?.to_string())
+    }
+}
+
+fn cors_origin_allowed(origin: &str, host_header: &str) -> bool {
+    let Some(hostname) = origin_hostname(origin) else {
+        return false;
+    };
+    let req_host = host_header.split(':').next().unwrap_or("");
+    hostname == req_host || is_private_or_loopback_host(&hostname)
+}
+
+fn handle_connection(stream: TcpStream, engine: Arc<Engine>, ui_dir: Option<PathBuf>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_nodelay(true);
+    let remote = stream.peer_addr().unwrap_or_else(|_| {
+        "127.0.0.1:0".parse().expect("static loopback addr")
+    });
+    let read_half = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(read_half);
+    let mut writer = stream;
+
+    loop {
+        let req = match read_request(&mut reader, remote) {
+            Some(r) => r,
+            None => break,
+        };
+
+        if req.body_too_large {
+            let _ = write_response(&mut writer, &req, Response::error(413, "request entity too large"), None, true);
+            break;
+        }
+
+        // CORS preflight is answered before the LAN gate (express cors order).
+        let origin_hdr = req.header("origin").map(|s| s.to_string());
+        let host_hdr = req.header("host").unwrap_or("").to_string();
+        let allowed_origin = origin_hdr.clone().filter(|o| cors_origin_allowed(o, &host_hdr));
+
+        if req.method == "OPTIONS"
+            && origin_hdr.is_some()
+            && req.header("access-control-request-method").is_some()
+        {
+            let mut resp = Response::empty(204);
+            if allowed_origin.is_some() {
+                resp.extra_headers.push((
+                    "Access-Control-Allow-Methods".to_string(),
+                    "GET,HEAD,PUT,PATCH,POST,DELETE".to_string(),
+                ));
+                let req_headers = req
+                    .header("access-control-request-headers")
+                    .unwrap_or("Origin, X-Requested-With, Content-Type, Accept")
+                    .to_string();
+                resp.extra_headers
+                    .push(("Access-Control-Allow-Headers".to_string(), req_headers));
+            }
+            let keep = req.keep_alive();
+            if write_response(&mut writer, &req, resp, allowed_origin.as_deref(), !keep).is_err() {
+                break;
+            }
+            if !keep {
+                break;
+            }
+            continue;
+        }
+
+        // WebSocket upgrade (path /ws) — handled before the LAN gate because
+        // the TS gate for sockets runs inside the ws connection handler.
+        if is_ws_upgrade(&req) {
+            handle_ws(reader, writer, &engine, &req);
+            return;
+        }
+
+        // LAN Companion Remote gate.
+        let lan_enabled = engine
+            .get_settings()
+            .get("lanRemoteEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !lan_enabled && !is_loopback_remote(&req.remote) {
+            let resp = Response::error(403, "LAN Companion Remote is disabled in PolyBlue Settings.");
+            let _ = write_response(&mut writer, &req, resp, allowed_origin.as_deref(), true);
+            break;
+        }
+
+        let resp = route(&req, &engine, &ui_dir);
+        let keep = req.keep_alive() && !resp.force_close;
+        let content_length_override = if req.method == "HEAD" { Some(resp.body.len()) } else { None };
+        let mut resp = resp;
+        if req.method == "HEAD" {
+            resp.body = Vec::new();
+        }
+        if write_response_with_len(&mut writer, &req, resp, allowed_origin.as_deref(), !keep, content_length_override).is_err() {
+            break;
+        }
+        if !keep {
+            break;
+        }
+    }
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn write_response(
+    writer: &mut TcpStream,
+    req: &Request,
+    resp: Response,
+    allowed_origin: Option<&str>,
+    close: bool,
+) -> std::io::Result<()> {
+    write_response_with_len(writer, req, resp, allowed_origin, close, None)
+}
+
+fn write_response_with_len(
+    writer: &mut TcpStream,
+    req: &Request,
+    resp: Response,
+    allowed_origin: Option<&str>,
+    close: bool,
+    content_length_override: Option<usize>,
+) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, status_text(resp.status));
+    if let Some(ct) = resp.content_type {
+        head.push_str(&format!("Content-Type: {}\r\n", ct));
+    }
+    let len = content_length_override.unwrap_or(resp.body.len());
+    head.push_str(&format!("Content-Length: {}\r\n", len));
+    head.push_str("X-Content-Type-Options: nosniff\r\n");
+    head.push_str("Referrer-Policy: no-referrer\r\n");
+    if req.path.starts_with("/api") {
+        head.push_str("Cache-Control: no-store\r\n");
+    }
+    for (k, v) in &resp.extra_headers {
+        head.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    if let Some(origin) = allowed_origin {
+        head.push_str(&format!("Access-Control-Allow-Origin: {}\r\n", origin));
+        head.push_str("Vary: Origin\r\n");
+    }
+    if close {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes())?;
+    if !resp.body.is_empty() {
+        writer.write_all(&resp.body)?;
+    }
+    writer.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+fn json_body(req: &Request) -> Result<Json, Response> {
+    let ct = req.header("content-type").unwrap_or("");
+    if ct.contains("application/json") && !req.body.is_empty() {
+        let text = String::from_utf8_lossy(&req.body);
+        match Json::parse(&text) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(Response::error(400, &format!("Unexpected token in JSON: {}", e))),
+        }
+    } else {
+        Ok(Json::new_obj())
+    }
+}
+
+fn engine_result<T>(result: Result<T, String>, map: impl FnOnce(T) -> Response) -> Response {
+    match result {
+        Ok(v) => map(v),
+        Err(message) => {
+            let status = status_error(&message);
+            Response::error(status, &message)
+        }
+    }
+}
+
+fn parse_id_array(body: &Json) -> Vec<String> {
+    match body.get("deviceIds") {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn truthy(v: Option<&Json>) -> bool {
+    match v {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(Json::Num(n)) => *n != 0.0 && n.is_finite(),
+        Some(Json::Str(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>) -> Response {
+    // Split raw path into segments, then decode each (Express param semantics).
+    let raw_segments: Vec<&str> = req.path.split('/').collect();
+    let segments: Vec<String> = raw_segments
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_decode(s))
+        .collect();
+    let method = req.method.as_str();
+
+    // --- Health & Snapshot ---
+    if segments == ["api", "health"] && method == "GET" {
+        return engine_result(engine.get_snapshot(), |snap| {
+            let mut o = Json::new_obj();
+            o.obj_set("ok", Json::Bool(true));
+            o.obj_set("driver", snap.get("adapter").and_then(|a| a.get("driver")).cloned().unwrap_or(Json::Null));
+            o.obj_set("activeLinks", snap.get("adapter").and_then(|a| a.get("activeLinks")).cloned().unwrap_or(Json::Num(0.0)));
+            o.obj_set("syncLocked", snap.get("sync").and_then(|s| s.get("syncLocked")).cloned().unwrap_or(Json::Null));
+            o.obj_set("uptimeSec", snap.get("diagnostics").and_then(|d| d.get("uptimeSec")).cloned().unwrap_or(Json::Num(0.0)));
+            Response::json(200, &o)
+        });
+    }
+    if segments == ["api", "state"] && (method == "GET" || method == "HEAD") {
+        return engine_result(engine.get_snapshot(), |snap| Response::json(200, &snap));
+    }
+
+    // --- Adapter controls ---
+    if segments == ["api", "adapter", "power"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let powered = truthy(body.get("powered"));
+                engine_result(engine.set_adapter_power(powered), |a| Response::json(200, &a))
+            }
+            Err(r) => r,
+        };
+    }
+    if segments == ["api", "scan", "start"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let duration = match body.get("durationMs") {
+                    Some(Json::Num(n)) if n.is_finite() => *n,
+                    _ => 8000.0,
+                };
+                engine_result(engine.start_scan(duration), |a| Response::json(200, &a))
+            }
+            Err(r) => r,
+        };
+    }
+    if segments == ["api", "scan", "stop"] && method == "POST" {
+        return engine_result(engine.stop_scan(), |a| Response::json(200, &a));
+    }
+
+    // --- Simultaneous multi-device controls ---
+    if segments == ["api", "devices", "connect-multi"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let ids = parse_id_array(&body);
+                engine_result(engine.connect_many(ids), |r| Response::json(200, &r.to_json()))
+            }
+            Err(r) => r,
+        };
+    }
+    if segments == ["api", "devices", "disconnect-multi"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let ids = parse_id_array(&body);
+                engine_result(engine.disconnect_many(ids), |_| {
+                    let mut o = Json::new_obj();
+                    o.obj_set("ok", Json::Bool(true));
+                    Response::json(200, &o)
+                })
+            }
+            Err(r) => r,
+        };
+    }
+    if segments == ["api", "devices", "external"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let id_ok = body.get("id").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                let name_ok = body.get("name").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if !id_ok || !name_ok {
+                    return Response::error(400, "id and name are required");
+                }
+                engine_result(engine.register_external_device(&body), |d| Response::json(201, &d))
+            }
+            Err(r) => r,
+        };
+    }
+
+    // --- Per-device controls ---
+    if segments.len() == 4 && segments[0] == "api" && segments[1] == "devices" {
+        let id = segments[2].clone();
+        match (method, segments[3].as_str()) {
+            ("POST", "connect") => {
+                return engine_result(engine.connect_many(vec![id]), |result| {
+                    if let Some((_, error)) = result.failed.first() {
+                        Response::error(400, error)
+                    } else {
+                        Response::json(200, &result.to_json())
+                    }
+                });
+            }
+            ("POST", "disconnect") => {
+                return engine_result(engine.disconnect_many(vec![id]), |_| {
+                    let mut o = Json::new_obj();
+                    o.obj_set("ok", Json::Bool(true));
+                    Response::json(200, &o)
+                });
+            }
+            ("POST", "pair") => {
+                return engine_result(engine.pair_device(&id), |d| Response::json(200, &d));
+            }
+            _ => {}
+        }
+    }
+    if segments.len() == 3 && segments[0] == "api" && segments[1] == "devices" {
+        let id = segments[2].clone();
+        match method {
+            "DELETE" => {
+                return engine_result(engine.remove_device(&id), |_| {
+                    let mut o = Json::new_obj();
+                    o.obj_set("ok", Json::Bool(true));
+                    Response::json(200, &o)
+                });
+            }
+            "PATCH" => {
+                return match json_body(req) {
+                    Ok(body) => engine_result(engine.update_device_audio(&id, &body), |d| Response::json(200, &d)),
+                    Err(r) => r,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    // --- Zero-drift sync controls ---
+    if segments == ["api", "sync"] && method == "PATCH" {
+        return match json_body(req) {
+            Ok(body) => engine_result(engine.update_sync_config(&body), |s| Response::json(200, &s)),
+            Err(r) => r,
+        };
+    }
+    if segments == ["api", "sync", "auto-align"] && method == "POST" {
+        return engine_result(engine.auto_align_all(), |s| Response::json(200, &s));
+    }
+
+    // --- Device groups (scenes) ---
+    if segments == ["api", "groups"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let members_ok = matches!(body.get("members"), Some(Json::Arr(a)) if !a.is_empty());
+                if name.trim().is_empty() || !members_ok {
+                    return Response::error(400, "name and non-empty members array are required");
+                }
+                let accent_raw = body.get("accent").and_then(|v| v.as_str()).unwrap_or("");
+                let accent = if ["cyan", "emerald", "violet", "amber", "rose"].contains(&accent_raw) {
+                    accent_raw.to_string()
+                } else {
+                    "cyan".to_string()
+                };
+                let description = body
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let mut input = Json::new_obj();
+                input.obj_set("name", Json::str(name.trim()));
+                input.obj_set("description", Json::str(description));
+                input.obj_set("accent", Json::str(accent));
+                input.obj_set("members", body.get("members").cloned().unwrap_or(Json::Arr(vec![])));
+                engine_result(engine.create_group(&input), |g| Response::json(201, &g))
+            }
+            Err(r) => r,
+        };
+    }
+    if segments.len() == 4 && segments[0] == "api" && segments[1] == "groups" && segments[3] == "activate" && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => {
+                let exclusive = truthy(body.get("exclusive"));
+                engine_result(engine.activate_group(&segments[2], exclusive), |g| Response::json(200, &g))
+            }
+            Err(r) => r,
+        };
+    }
+    if segments.len() == 3 && segments[0] == "api" && segments[1] == "groups" && method == "DELETE" {
+        return engine_result(engine.delete_group(&segments[2]), |_| {
+            let mut o = Json::new_obj();
+            o.obj_set("ok", Json::Bool(true));
+            Response::json(200, &o)
+        });
+    }
+
+    // --- Settings & config ---
+    if segments == ["api", "settings"] && method == "PATCH" {
+        return match json_body(req) {
+            Ok(body) => engine_result(engine.update_settings(&body), |s| Response::json(200, &s)),
+            Err(r) => r,
+        };
+    }
+    if segments == ["api", "config", "export"] && method == "GET" {
+        return Response::json(200, &engine.export_config());
+    }
+    if segments == ["api", "config", "import"] && method == "POST" {
+        return match json_body(req) {
+            Ok(body) => engine_result(engine.import_config(&body), |s| Response::json(200, &s)),
+            Err(r) => r,
+        };
+    }
+    if segments == ["api", "config", "reset"] && method == "POST" {
+        return engine_result(engine.reset_to_defaults(), |s| Response::json(200, &s));
+    }
+
+    // --- Static UI + SPA fallback ---
+    if (method == "GET" || method == "HEAD") && !req.path.starts_with("/api") && req.path != "/ws" {
+        if let Some(dir) = ui_dir {
+            if let Some(resp) = serve_static(dir, &req.path, req) {
+                return resp;
+            }
+            if let Some(resp) = serve_file(&dir.join("index.html"), req) {
+                return resp;
+            }
+        }
+    }
+
+    Response::error(404, &format!("Cannot {} {}", method, req.path))
+}
+
+fn mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request) -> Option<Response> {
+    let decoded = percent_decode(raw_path);
+    let mut parts: Vec<String> = Vec::new();
+    for part in decoded.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if parts.pop().is_none() {
+                return Some(Response {
+                    status: 403,
+                    body: b"Forbidden".to_vec(),
+                    content_type: Some("text/plain; charset=utf-8"),
+                    extra_headers: Vec::new(),
+                    force_close: false,
+                });
+            }
+            continue;
+        }
+        parts.push(part.to_string());
+    }
+    let target = parts.iter().fold(ui_dir.to_path_buf(), |acc, p| acc.join(p));
+    if target.is_file() {
+        return serve_file(&target, req);
+    }
+    if target.is_dir() {
+        let index = target.join("index.html");
+        if index.is_file() {
+            return serve_file(&index, req);
+        }
+    }
+    None
+}
+
+fn serve_file(path: &Path, req: &Request) -> Option<Response> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let mtime_secs = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())?;
+
+    let mut extra = vec![("Cache-Control".to_string(), "public, max-age=0".to_string())];
+    extra.push(("Last-Modified".to_string(), format_http_date(mtime_secs)));
+
+    if let Some(ims) = req.header("if-modified-since") {
+        if let Some(ims_secs) = parse_http_date(ims) {
+            if ims_secs >= mtime_secs {
+                return Some(Response {
+                    status: 304,
+                    body: Vec::new(),
+                    content_type: None,
+                    extra_headers: extra,
+                    force_close: false,
+                });
+            }
+        }
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    Some(Response {
+        status: 200,
+        body: bytes,
+        content_type: Some(mime_type(path)),
+        extra_headers: extra,
+        force_close: false,
+    })
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn format_http_date(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86400) as i64;
+    let secs = epoch_secs % 86400;
+    let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    // Civil-from-days algorithm (Howard Hinnant).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let weekday = ((days % 7 + 7 + 4) % 7) as usize; // 1970-01-01 was Thursday
+    format!(
+        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[weekday],
+        d,
+        MONTHS[(m - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
+    )
+}
+
+fn parse_http_date(text: &str) -> Option<u64> {
+    // Parses the IMF-fixdate format we emit: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let comma = text.find(", ")?;
+    let rest = &text[comma + 2..];
+    let mut parts = rest.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|m| *m == month_name)? as i64 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let mut tparts = time.split(':');
+    let hour: i64 = tparts.next()?.parse().ok()?;
+    let minute: i64 = tparts.next()?.parse().ok()?;
+    let second: i64 = tparts.next()?.parse().ok()?;
+
+    // Days-from-civil (Howard Hinnant).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second;
+    if secs < 0 {
+        None
+    } else {
+        Some(secs as u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket (RFC 6455, std-only)
+// ---------------------------------------------------------------------------
+
+fn is_ws_upgrade(req: &Request) -> bool {
+    if req.method != "GET" || req.path != "/ws" {
+        return false;
+    }
+    let upgrade = req.header("upgrade").unwrap_or("").to_lowercase();
+    let connection = req.header("connection").unwrap_or("").to_lowercase();
+    upgrade.contains("websocket")
+        && connection.contains("upgrade")
+        && req.header("sec-websocket-key").is_some()
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn ws_accept_key(key: &str) -> String {
+    let combined = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+    base64_encode(&sha1(combined.as_bytes()))
+}
+
+fn ws_send_frame(writer: &Arc<Mutex<TcpStream>>, opcode: u8, payload: &[u8]) -> bool {
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | opcode);
+    let len = payload.len();
+    if len < 126 {
+        header.push(len as u8);
+    } else if len <= 0xFFFF {
+        header.push(126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mut stream = writer.lock().unwrap();
+    stream.write_all(&header).is_ok() && stream.write_all(payload).is_ok() && stream.flush().is_ok()
+}
+
+fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> Option<(bool, u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).ok()?;
+    let fin = head[0] & 0x80 != 0;
+    let opcode = head[0] & 0x0F;
+    let masked = head[1] & 0x80 != 0;
+    let mut len = (head[1] & 0x7F) as u64;
+    if len == 126 {
+        let mut b = [0u8; 2];
+        reader.read_exact(&mut b).ok()?;
+        len = u16::from_be_bytes(b) as u64;
+    } else if len == 127 {
+        let mut b = [0u8; 8];
+        reader.read_exact(&mut b).ok()?;
+        len = u64::from_be_bytes(b);
+    }
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        reader.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0u8; len as usize];
+    if len > 0 {
+        reader.read_exact(&mut payload).ok()?;
+    }
+    if masked {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    Some((fin, opcode, payload))
+}
+
+fn handle_ws(mut reader: BufReader<TcpStream>, writer: TcpStream, engine: &Arc<Engine>, req: &Request) {
+    let key = req.header("sec-websocket-key").unwrap_or("").to_string();
+    let accept = ws_accept_key(&key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept
+    );
+    let writer = Arc::new(Mutex::new(writer));
+    {
+        let mut w = writer.lock().unwrap();
+        if w.write_all(handshake.as_bytes()).is_err() {
+            return;
+        }
+        let _ = w.flush();
+    }
+
+    let closed = Arc::new(AtomicBool::new(false));
+
+    // LAN gate for sockets (checked after upgrade, like the TS handler).
+    let lan_enabled = engine
+        .get_settings()
+        .get("lanRemoteEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if !lan_enabled && !is_loopback_remote(&req.remote) {
+        let mut payload = Vec::with_capacity(2 + "LAN Companion Remote disabled".len());
+        payload.extend_from_slice(&1008u16.to_be_bytes());
+        payload.extend_from_slice(b"LAN Companion Remote disabled");
+        ws_send_frame(&writer, 8, &payload);
+        return;
+    }
+
+    let rx = engine.subscribe();
+
+    // Initial snapshot frame (received events queue behind it).
+    if let Ok(snap) = engine.get_snapshot() {
+        let mut event = Json::new_obj();
+        event.obj_set("type", Json::str("snapshot"));
+        event.obj_set("payload", snap);
+        if !ws_send_frame(&writer, 1, event.to_string_compact().as_bytes()) {
+            return;
+        }
+    }
+
+    // Heartbeat: ping every 30s; terminate sockets that stop ponging.
+    let alive = Arc::new(AtomicBool::new(true));
+    {
+        let writer_hb = Arc::clone(&writer);
+        let alive_hb = Arc::clone(&alive);
+        let closed_hb = Arc::clone(&closed);
+        std::thread::Builder::new()
+            .name("polyblue-ws-heartbeat".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                if closed_hb.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !alive_hb.swap(false, Ordering::Relaxed) {
+                    let _ = writer_hb.lock().unwrap().shutdown(Shutdown::Both);
+                    break;
+                }
+                if !ws_send_frame(&writer_hb, 9, &[]) {
+                    break;
+                }
+            })
+            .ok();
+    }
+
+    // Engine-event forwarder.
+    {
+        let writer_fwd = Arc::clone(&writer);
+        let closed_fwd = Arc::clone(&closed);
+        std::thread::Builder::new()
+            .name("polyblue-ws-forwarder".to_string())
+            .spawn(move || loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(message) => {
+                        if closed_fwd.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !ws_send_frame(&writer_fwd, 1, message.as_bytes()) {
+                            closed_fwd.store(true, Ordering::Relaxed);
+                            let _ = writer_fwd.lock().unwrap().shutdown(Shutdown::Both);
+                            break;
+                        }
+                    }
+                    Err(mpsc_timeout) => {
+                        if closed_fwd.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if matches!(mpsc_timeout, std::sync::mpsc::RecvTimeoutError::Disconnected) {
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
+    // Read loop: pong replies, close handshake; data frames are ignored
+    // (the TS server registers no message handler either).
+    loop {
+        let Some((_fin, opcode, payload)) = read_ws_frame(&mut reader) else {
+            break;
+        };
+        match opcode {
+            8 => {
+                ws_send_frame(&writer, 8, &payload);
+                break;
+            }
+            9 => {
+                if !ws_send_frame(&writer, 10, &payload) {
+                    break;
+                }
+            }
+            10 => {
+                alive.store(true, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    closed.store(true, Ordering::Relaxed);
+    let _ = writer.lock().unwrap().shutdown(Shutdown::Both);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha1_known_vectors() {
+        assert_eq!(base64_encode(&sha1(b"abc")), "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=");
+        assert_eq!(
+            base64_encode(&sha1(b"The quick brown fox jumps over the lazy dog")),
+            "L9ThxnotKPzthJ7hu3bnORuT6xI="
+        );
+    }
+
+    #[test]
+    fn ws_accept_matches_rfc_example() {
+        // RFC 6455 §1.3 example.
+        assert_eq!(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn cors_policy_matches_ts() {
+        assert!(cors_origin_allowed("http://localhost:5173", "localhost:4720"));
+        assert!(cors_origin_allowed("http://192.168.1.20:5173", "192.168.1.2:4720"));
+        assert!(cors_origin_allowed("http://10.0.0.5:3000", "example.com"));
+        assert!(cors_origin_allowed("http://printer.lan", "nas"));
+        assert!(!cors_origin_allowed("https://evil.example.com", "localhost:4720"));
+        assert!(!cors_origin_allowed("https://8.8.8.8", "localhost:4720"));
+        assert!(cors_origin_allowed("http://myhost:9999", "myhost:4720"));
+        assert!(!cors_origin_allowed("null", "localhost:4720"));
+    }
+
+    #[test]
+    fn http_date_round_trip() {
+        let cases = [0u64, 1_000_000_000, 1_700_000_000, 1_767_225_600];
+        for secs in cases {
+            let text = format_http_date(secs);
+            assert_eq!(parse_http_date(&text), Some(secs), "round trip {}", text);
+        }
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(format_http_date(1_000_000_000), "Sun, 09 Sep 2001 01:46:40 GMT");
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("58%3AFC%3AC6"), "58:FC:C6");
+        assert_eq!(percent_decode("a+b"), "a+b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%41%42"), "AB");
+    }
+}

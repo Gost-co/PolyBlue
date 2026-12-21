@@ -144,7 +144,7 @@ async function main(): Promise<void> {
         });
         console.log(`Updated ${args[1]} manual latency offset to ${ms} ms.`);
       } else {
-        printHelp();
+        throw new Error('Usage: polyblue sync align | polyblue sync offset <mac> <ms>');
       }
       break;
     }
@@ -164,7 +164,7 @@ async function main(): Promise<void> {
         console.log(`Activated group ${args[1]}.`);
         await cmdStatus();
       } else {
-        printHelp();
+        throw new Error('Usage: polyblue group list | polyblue group run <group-id> [--exclusive]');
       }
       break;
     }
@@ -183,7 +183,8 @@ async function main(): Promise<void> {
     }
 
     default:
-      printHelp();
+      // Unknown commands are errors (exit 1 via main().catch), not successes.
+      throw new Error(`Unknown command "${cmd}". Run "polyblue --help" for usage.`);
   }
 }
 

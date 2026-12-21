@@ -325,6 +325,18 @@ npm run dev
 
 Then open **http://localhost:5173**. Stop the running app with **Ctrl+C** in the terminal.
 
+#### Single-binary Rust daemon (alternative)
+
+The daemon and CLI also ship as a dependency-free Rust binary (std-only — no crates.io dependencies) with identical REST/WebSocket behaviour:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+./rust/target/release/polyblue            # daemon on :4720, serves the built UI
+./rust/target/release/polyblue status     # CLI client against a running daemon
+```
+
+Build the UI first (`npm run build`) so `packages/ui/dist` exists, or point `POLYBLUE_UI_DIR` at any static build. The TypeScript daemon under `packages/daemon` remains the reference implementation.
+
 ---
 
 ### Platform-Specific Native Setup

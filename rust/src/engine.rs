@@ -1,0 +1,1972 @@
+//! PolyBlueEngine — a faithful port of `engine/connection-manager.ts`.
+//!
+//! The TS engine is single-threaded async; here the engine state lives behind
+//! a mutex with short critical sections, drivers are `Arc<dyn BluetoothDriver>`
+//! (callable without holding the engine lock), connects run on per-device
+//! worker threads with the same stagger semantics, and a telemetry thread
+//! replaces the `setInterval` watchdog.
+
+use crate::domain::{
+    audio_get_f64, audio_set, clamp, codec_spec, compute_sync_plan, eq_obj, eq_preset, format_num,
+    js_round, new_group_id, now_ms, proximity_state, round2, DeviceExt, KalmanDriftEstimator,
+};
+use crate::drivers::detector::{probe_environment, EnvironmentProbe};
+use crate::drivers::native::{LinuxDriver, MacOSDriver, WindowsDriver};
+use crate::drivers::virtual_driver::VirtualDriver;
+use crate::drivers::{upsert_device, BluetoothDriver};
+use crate::json::Json;
+use crate::store::{sanitize_group_members, StateStore};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+
+const VALID_ROUTING: &[&str] = &["stereo", "left", "right", "mono", "subwoofer"];
+const VALID_DRIVERS: &[&str] = &["auto", "linux", "windows", "macos", "virtual"];
+
+fn finite(v: Option<&Json>) -> Option<f64> {
+    match v {
+        Some(Json::Num(n)) if n.is_finite() => Some(*n),
+        _ => None,
+    }
+}
+
+fn remove_key(obj: &mut Json, key: &str) {
+    if let Json::Obj(entries) = obj {
+        entries.retain(|(k, _)| k != key);
+    }
+}
+
+fn event_obj(ty: &str, payload: Json) -> Json {
+    let mut e = Json::new_obj();
+    e.obj_set("type", Json::str(ty));
+    e.obj_set("payload", payload);
+    e
+}
+
+fn broadcast(subscribers: &Arc<Mutex<Vec<mpsc::Sender<String>>>>, event: &Json) {
+    let serialized = event.to_string_compact();
+    let mut subs = subscribers.lock().unwrap();
+    subs.retain(|tx| tx.send(serialized.clone()).is_ok());
+}
+
+fn dedupe_filter(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in ids {
+        if id.trim().is_empty() {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+struct Inner {
+    devices_cache: Vec<Json>,
+    sync_state: Json,
+    drift: HashMap<String, KalmanDriftEstimator>,
+    connecting_ids: HashSet<String>,
+    proximity_cooldown: HashMap<String, i64>,
+}
+
+pub struct ConnectOutcome {
+    pub connected: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl ConnectOutcome {
+    pub fn to_json(&self) -> Json {
+        let mut o = Json::new_obj();
+        o.obj_set(
+            "connected",
+            Json::Arr(self.connected.iter().map(|id| Json::str(id.as_str())).collect()),
+        );
+        o.obj_set(
+            "failed",
+            Json::Arr(
+                self.failed
+                    .iter()
+                    .map(|(id, error)| {
+                        let mut f = Json::new_obj();
+                        f.obj_set("id", Json::str(id.as_str()));
+                        f.obj_set("error", Json::str(error.as_str()));
+                        f
+                    })
+                    .collect(),
+            ),
+        );
+        o
+    }
+}
+
+pub struct Engine {
+    store: Arc<StateStore>,
+    port: i64,
+    started_at: i64,
+    inner: Arc<Mutex<Inner>>,
+    driver_slot: Arc<Mutex<Option<Arc<dyn BluetoothDriver>>>>,
+    load_lock: Mutex<()>,
+    probe_slot: Mutex<Option<EnvironmentProbe>>,
+    subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
+    telemetry_stop: Arc<AtomicBool>,
+    telemetry_busy: Arc<AtomicBool>,
+    self_ref: Mutex<Option<Weak<Engine>>>,
+}
+
+fn node_version_string() -> String {
+    match option_env!("POLYBLUE_RUSTC_VERSION") {
+        Some(v) => format!("rustc {}", v),
+        None => "rustc unknown".to_string(),
+    }
+}
+
+impl Engine {
+    pub fn new_arc(data_dir: Option<PathBuf>, port: i64, forced_driver: Option<&str>) -> Arc<Engine> {
+        let store = Arc::new(StateStore::new(data_dir));
+        if let Some(forced) = forced_driver {
+            store.update(|s| {
+                if let Some(settings) = s.get_mut("settings") {
+                    settings.obj_set("driverMode", Json::str(forced));
+                }
+            });
+        }
+        let saved_sync = store
+            .get()
+            .get("syncOptions")
+            .cloned()
+            .unwrap_or_else(Json::new_obj);
+        let mut sync_state = Json::new_obj();
+        for key in ["enabled", "autoAlign", "driftCorrection", "safetyBufferMs", "masterVolume", "linkedVolume"] {
+            if let Some(v) = saved_sync.get(key) {
+                sync_state.obj_set(key, v.clone());
+            }
+        }
+        sync_state.obj_set("masterTargetLatencyMs", Json::Num(0.0));
+        sync_state.obj_set("maxPhaseErrorMs", Json::Num(0.0));
+        sync_state.obj_set("syncLocked", Json::Bool(true));
+        sync_state.obj_set("calibratedAt", Json::Null);
+
+        let engine = Arc::new(Engine {
+            store,
+            port,
+            started_at: now_ms(),
+            inner: Arc::new(Mutex::new(Inner {
+                devices_cache: Vec::new(),
+                sync_state,
+                drift: HashMap::new(),
+                connecting_ids: HashSet::new(),
+                proximity_cooldown: HashMap::new(),
+            })),
+            driver_slot: Arc::new(Mutex::new(None)),
+            load_lock: Mutex::new(()),
+            probe_slot: Mutex::new(None),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            telemetry_stop: Arc::new(AtomicBool::new(false)),
+            telemetry_busy: Arc::new(AtomicBool::new(false)),
+            self_ref: Mutex::new(None),
+        });
+        *engine.self_ref.lock().unwrap() = Some(Arc::downgrade(&engine));
+        engine
+    }
+
+    fn strong_self(&self) -> Option<Arc<Engine>> {
+        self.self_ref.lock().unwrap().as_ref().and_then(|w| w.upgrade())
+    }
+
+    fn driver(&self) -> Result<Arc<dyn BluetoothDriver>, String> {
+        self.driver_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "driver not initialized".to_string())
+    }
+
+    pub fn subscribe(&self) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel::<String>();
+        self.subscribers.lock().unwrap().push(tx);
+        rx
+    }
+
+    fn emit(&self, event: &Json) {
+        broadcast(&self.subscribers, event);
+    }
+
+    fn log(&self, level: &str, message: &str) {
+        let mut payload = Json::new_obj();
+        payload.obj_set("timestamp", Json::Num(now_ms() as f64));
+        payload.obj_set("level", Json::str(level));
+        payload.obj_set("message", Json::str(message));
+        self.emit(&event_obj("log", payload));
+    }
+
+    fn emit_device_updated(&self, dev: &Json) {
+        self.emit(&event_obj("device:updated", dev.clone()));
+    }
+
+    fn emit_snapshot(&self) -> Result<Json, String> {
+        let snap = self.get_snapshot()?;
+        self.emit(&event_obj("snapshot", snap.clone()));
+        Ok(snap)
+    }
+
+    pub fn get_settings(&self) -> Json {
+        self.store
+            .get()
+            .get("settings")
+            .cloned()
+            .unwrap_or_else(Json::new_obj)
+    }
+
+    pub fn get_snapshot(&self) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let adapter = driver.get_adapter_info();
+        let (devices, sync) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.devices_cache.clone(), inner.sync_state.clone())
+        };
+        let state = self.store.get();
+        let settings = state.get("settings").cloned().unwrap_or_else(Json::new_obj);
+        let groups = state
+            .get("groups")
+            .cloned()
+            .unwrap_or_else(|| Json::Arr(vec![]));
+
+        let probe = self.probe_slot.lock().unwrap().clone();
+        let (platform, os_release, detected_tools, lan_addresses, probe_notes) = match &probe {
+            Some(p) => (
+                p.platform.clone(),
+                p.os_release.clone(),
+                p.detected_tools.clone(),
+                p.lan_addresses.clone(),
+                p.notes.clone(),
+            ),
+            None => ("other".to_string(), String::new(), Json::new_obj(), Vec::new(), Vec::new()),
+        };
+        let mut driver_notes = probe_notes;
+        driver_notes.extend(driver.driver_notes());
+
+        let mut diagnostics = Json::new_obj();
+        diagnostics.obj_set("platform", Json::str(platform));
+        diagnostics.obj_set("osRelease", Json::str(os_release));
+        diagnostics.obj_set("nodeVersion", Json::str(node_version_string()));
+        diagnostics.obj_set(
+            "uptimeSec",
+            Json::Num(js_round((now_ms() - self.started_at) as f64 / 1000.0)),
+        );
+        diagnostics.obj_set("detectedTools", detected_tools);
+        diagnostics.obj_set(
+            "lanAddresses",
+            Json::Arr(lan_addresses.iter().map(|a| Json::str(a.as_str())).collect()),
+        );
+        diagnostics.obj_set("port", Json::Num(self.port as f64));
+        diagnostics.obj_set(
+            "driverNotes",
+            Json::Arr(driver_notes.iter().map(|n| Json::str(n.as_str())).collect()),
+        );
+
+        let mut snap = Json::new_obj();
+        snap.obj_set("adapter", adapter);
+        snap.obj_set("sync", sync);
+        snap.obj_set("settings", settings);
+        snap.obj_set("devices", Json::Arr(devices));
+        snap.obj_set("groups", groups);
+        snap.obj_set("diagnostics", diagnostics);
+        snap.obj_set("serverTime", Json::Num(now_ms() as f64));
+        Ok(snap)
+    }
+
+    pub fn initialize(&self) -> Result<(), String> {
+        let probe = probe_environment();
+        *self.probe_slot.lock().unwrap() = Some(probe);
+
+        let mode = self
+            .get_settings()
+            .get("driverMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string();
+        self.load_driver(&mode)?;
+
+        let settings = self.get_settings();
+        let auto_reconnect = settings
+            .get("autoReconnectOnStartup")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let last_ids: Vec<String> = self
+            .store
+            .get()
+            .get("lastConnectedIds")
+            .and_then(|v| v.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if auto_reconnect && !last_ids.is_empty() {
+            let to_reconnect: Vec<String> = {
+                let inner = self.inner.lock().unwrap();
+                last_ids
+                    .iter()
+                    .filter(|id| {
+                        inner.devices_cache.iter().any(|d| {
+                            d.dev_id() == **id
+                                && d.get("paired").and_then(|v| v.as_bool()).unwrap_or(false)
+                                && !d.dev_connected()
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if !to_reconnect.is_empty() {
+                self.log(
+                    "info",
+                    &format!(
+                        "Auto-reconnecting {} previously active device(s)...",
+                        to_reconnect.len()
+                    ),
+                );
+                self.connect_many(to_reconnect)?;
+            }
+        }
+
+        self.start_telemetry_thread();
+        Ok(())
+    }
+
+    fn start_telemetry_thread(&self) {
+        let Some(engine) = self.strong_self() else {
+            return;
+        };
+        let stop = Arc::clone(&self.telemetry_stop);
+        std::thread::Builder::new()
+            .name("polyblue-telemetry".to_string())
+            .spawn(move || loop {
+                let interval_ms = engine
+                    .get_settings()
+                    .get("watchdogIntervalMs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2200.0)
+                    .clamp(1000.0, 30000.0) as u64;
+                std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                engine.tick_telemetry();
+            })
+            .ok();
+    }
+
+    pub fn shutdown(&self) {
+        self.telemetry_stop.store(true, Ordering::Relaxed);
+        self.store.flush();
+        if let Ok(driver) = self.driver() {
+            let _ = driver.shutdown();
+        }
+    }
+
+    fn instantiate_driver(mode: &str) -> Arc<dyn BluetoothDriver> {
+        match mode {
+            "linux" => Arc::new(LinuxDriver::new()),
+            "windows" => Arc::new(WindowsDriver::new()),
+            "macos" => Arc::new(MacOSDriver::new()),
+            _ => Arc::new(VirtualDriver::new()),
+        }
+    }
+
+    pub fn load_driver(&self, requested: &str) -> Result<(), String> {
+        let _guard = self.load_lock.lock().unwrap();
+        if let Some(old) = self.driver_slot.lock().unwrap().take() {
+            old.shutdown()?;
+        }
+        let target: String = if requested == "auto" {
+            self.probe_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|p| p.recommended_driver.clone())
+                .unwrap_or_else(|| "virtual".to_string())
+        } else {
+            requested.to_string()
+        };
+
+        let driver = Self::instantiate_driver(&target);
+        driver.initialize()?;
+        *self.driver_slot.lock().unwrap() = Some(Arc::clone(&driver));
+
+        self.store.update(|s| {
+            if let Some(settings) = s.get_mut("settings") {
+                settings.obj_set("driverMode", Json::str(requested));
+            }
+        });
+        self.store.save(false);
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.drift.clear();
+            inner.devices_cache = driver.get_devices();
+        }
+        self.apply_saved_device_prefs();
+        self.recompute_sync(true)?;
+
+        self.log(
+            "info",
+            &format!(
+                "Initialized {} driver ({}).",
+                driver.mode().to_uppercase(),
+                driver.audio_backend()
+            ),
+        );
+        self.emit_snapshot()?;
+        Ok(())
+    }
+
+    fn apply_saved_device_prefs(&self) {
+        let prefs = self
+            .store
+            .get()
+            .get("devicePrefs")
+            .cloned()
+            .unwrap_or_else(Json::new_obj);
+        let mut inner = self.inner.lock().unwrap();
+        for dev in inner.devices_cache.iter_mut() {
+            let Some(p) = prefs.get(&dev.dev_id()).cloned() else {
+                continue;
+            };
+            if let Some(alias) = p.get("alias").and_then(|v| v.as_str()) {
+                dev.obj_set("alias", Json::str(alias));
+            }
+            if let Some(Json::Bool(b)) = p.get("favorite") {
+                dev.obj_set("favorite", Json::Bool(*b));
+            }
+            if let Some(Json::Num(n)) = p.get("volume") {
+                audio_set(dev, "volume", Json::Num(*n));
+            }
+            if let Some(routing) = p.get("routing").and_then(|v| v.as_str()) {
+                audio_set(dev, "routing", Json::str(routing));
+            }
+            if let Some(Json::Num(n)) = p.get("manualOffsetMs") {
+                audio_set(dev, "manualOffsetMs", Json::Num(*n));
+            }
+            if p.get("eq").is_some() {
+                let eq = p.get("eq").unwrap().clone();
+                audio_set(dev, "eq", eq);
+            }
+            if p.get("proximity").is_some() {
+                let prox = p.get("proximity").unwrap().clone();
+                dev.obj_set("proximity", prox);
+            }
+            if let Some(codec) = p.get("codec").and_then(|v| v.as_str()) {
+                let supported = dev
+                    .get("audio")
+                    .and_then(|a| a.get("supportedCodecs"))
+                    .and_then(|v| v.as_arr())
+                    .map(|arr| arr.iter().any(|c| c.as_str() == Some(codec)))
+                    .unwrap_or(false);
+                if supported {
+                    let base = codec_spec(codec).base_latency_ms;
+                    audio_set(dev, "codec", Json::str(codec));
+                    audio_set(dev, "intrinsicLatencyMs", Json::Num(base));
+                }
+            }
+        }
+    }
+
+    fn save_device_pref(&self, dev: &Json) {
+        let id = dev.dev_id();
+        let audio = dev.get("audio").cloned().unwrap_or_else(Json::new_obj);
+        let mut pref = Json::new_obj();
+        if let Some(Json::Str(alias)) = dev.get("alias") {
+            pref.obj_set("alias", Json::str(alias.as_str()));
+        }
+        if let Some(fav) = dev.get("favorite") {
+            pref.obj_set("favorite", fav.clone());
+        }
+        for key in ["volume", "routing", "manualOffsetMs", "codec", "eq"] {
+            if let Some(v) = audio.get(key) {
+                pref.obj_set(key, v.clone());
+            }
+        }
+        if let Some(prox) = dev.get("proximity") {
+            pref.obj_set("proximity", prox.clone());
+        }
+        self.store.update(|s| {
+            if let Some(prefs) = s.get_mut("devicePrefs") {
+                prefs.obj_set(id.as_str(), pref);
+            }
+        });
+        self.store.save(false);
+    }
+
+    fn sync_last_connected_ids(&self) {
+        let ids: Vec<Json> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .devices_cache
+                .iter()
+                .filter(|d| d.dev_connected())
+                .map(|d| Json::str(d.dev_id().as_str()))
+                .collect()
+        };
+        self.store.update(|s| {
+            s.obj_set("lastConnectedIds", Json::Arr(ids));
+        });
+        self.store.save(false);
+    }
+
+    fn persist_sync_options(&self) {
+        let sync = self.inner.lock().unwrap().sync_state.clone();
+        let mut so = Json::new_obj();
+        for key in ["enabled", "autoAlign", "driftCorrection", "safetyBufferMs", "masterVolume", "linkedVolume"] {
+            if let Some(v) = sync.get(key) {
+                so.obj_set(key, v.clone());
+            }
+        }
+        self.store.update(|s| {
+            s.obj_set("syncOptions", so);
+        });
+        self.store.save(false);
+    }
+
+    pub fn set_adapter_power(&self, powered: bool) -> Result<Json, String> {
+        let driver = self.driver()?;
+        driver.set_powered(powered)?;
+        let fresh = driver.get_devices();
+        {
+            self.inner.lock().unwrap().devices_cache = fresh;
+        }
+        self.recompute_sync(true)?;
+        let adapter = driver.get_adapter_info();
+        self.log(
+            "info",
+            &format!("Bluetooth radio powered {}.", if powered { "ON" } else { "OFF" }),
+        );
+        self.emit_snapshot()?;
+        Ok(adapter)
+    }
+
+    pub fn start_scan(&self, duration_ms: f64) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let safe = finite(Some(&Json::Num(duration_ms)))
+            .unwrap_or(8000.0)
+            .clamp(1000.0, 30000.0);
+        driver.start_scan(safe as i64)?;
+        self.log(
+            "info",
+            &format!(
+                "Scanning for nearby Classic BT, BLE, and LE Audio devices ({}s)...",
+                format_num(js_round(safe / 1000.0))
+            ),
+        );
+        let adapter = driver.get_adapter_info();
+        self.emit(&event_obj("adapter:updated", adapter.clone()));
+        Ok(adapter)
+    }
+
+    pub fn stop_scan(&self) -> Result<Json, String> {
+        let driver = self.driver()?;
+        driver.stop_scan()?;
+        let adapter = driver.get_adapter_info();
+        self.emit(&event_obj("adapter:updated", adapter.clone()));
+        Ok(adapter)
+    }
+
+    pub fn connect_many(&self, device_ids: Vec<String>) -> Result<ConnectOutcome, String> {
+        let driver = self.driver()?;
+        let unique = dedupe_filter(&device_ids);
+        let stagger_ms = self
+            .get_settings()
+            .get("staggerPagingMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(140.0)
+            .clamp(40.0, 600.0) as u64;
+
+        let mut outcome = ConnectOutcome {
+            connected: Vec::new(),
+            failed: Vec::new(),
+        };
+        if unique.is_empty() {
+            return Ok(outcome);
+        }
+
+        if unique.len() > 1 {
+            self.log(
+                "info",
+                &format!(
+                    "Initiating parallel multi-link connect for {} devices (stagger {}ms)...",
+                    unique.len(),
+                    stagger_ms
+                ),
+            );
+        } else {
+            self.log("info", &format!("Connecting to {}...", unique[0]));
+        }
+
+        // Reserve + mark queued immediately (mirrors TS pre-task behavior).
+        let mut to_run: Vec<(String, usize)> = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for id in &unique {
+                let mark = inner
+                    .devices_cache
+                    .iter_mut()
+                    .find(|d| d.dev_id() == *id)
+                    .filter(|d| !d.dev_connected());
+                if let Some(dev) = mark {
+                    dev.obj_set("phase", Json::str("queued"));
+                    dev.obj_set("phaseProgress", Json::Num(10.0));
+                    let payload = dev.clone();
+                    drop(inner);
+                    self.emit_device_updated(&payload);
+                    inner = self.inner.lock().unwrap();
+                }
+            }
+            for (index, id) in unique.iter().enumerate() {
+                if inner.connecting_ids.insert(id.clone()) {
+                    to_run.push((id.clone(), index));
+                }
+            }
+        }
+
+        let (tx, rx) = mpsc::channel::<(String, Result<Json, String>)>();
+        for (id, index) in &to_run {
+            let tx = tx.clone();
+            let tx_fallback = tx.clone();
+            let driver = Arc::clone(&driver);
+            let inner_arc = Arc::clone(&self.inner);
+            let subs = Arc::clone(&self.subscribers);
+            let id_clone = id.clone();
+            let index = *index;
+            let spawn_result = std::thread::Builder::new()
+                .name("polyblue-connect".to_string())
+                .spawn(move || {
+                    if index > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(stagger_ms * index as u64));
+                    }
+                    let inner_cb = Arc::clone(&inner_arc);
+                    let subs_cb = Arc::clone(&subs);
+                    let id_cb = id_clone.clone();
+                    let cb = move |phase: &str, progress: i64| {
+                        let payload: Option<Json> = {
+                            let mut inner = inner_cb.lock().unwrap();
+                            inner
+                                .devices_cache
+                                .iter_mut()
+                                .find(|d| d.dev_id() == id_cb)
+                                .map(|dev| {
+                                    dev.obj_set("phase", Json::str(phase));
+                                    dev.obj_set("phaseProgress", Json::Num(progress as f64));
+                                    dev.clone()
+                                })
+                        };
+                        if let Some(payload) = payload {
+                            broadcast(&subs_cb, &event_obj("device:updated", payload));
+                        }
+                    };
+                    let result = driver.connect_device(&id_clone, &cb);
+                    let _ = tx.send((id_clone, result));
+                });
+            if spawn_result.is_err() {
+                let _ = tx_fallback.send((id.clone(), Err("failed to spawn connect worker".to_string())));
+            }
+        }
+        drop(tx);
+
+        for _ in 0..to_run.len() {
+            let Ok((id, result)) = rx.recv() else {
+                break;
+            };
+            let mut inner = self.inner.lock().unwrap();
+            inner.connecting_ids.remove(&id);
+            match result {
+                Ok(dev) => {
+                    let name = dev.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let supports = dev.audio_supports_audio();
+                    let codec_or_transport = if supports {
+                        dev.get("audio")
+                            .and_then(|a| a.get("codec"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        dev.get("transport")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_uppercase()
+                    };
+                    upsert_device(&mut inner.devices_cache, dev);
+                    outcome.connected.push(id);
+                    drop(inner);
+                    self.log("info", &format!("Connected {} ({}).", name, codec_or_transport));
+                }
+                Err(message) => {
+                    outcome.failed.push((id.clone(), message.clone()));
+                    let failed_payload = inner
+                        .devices_cache
+                        .iter_mut()
+                        .find(|d| d.dev_id() == id)
+                        .map(|cached| {
+                            cached.obj_set("phase", Json::str("error"));
+                            cached.obj_set("lastError", Json::str(message.as_str()));
+                            cached.clone()
+                        });
+                    drop(inner);
+                    if let Some(payload) = failed_payload {
+                        self.emit_device_updated(&payload);
+                    }
+                    self.log("error", &format!("Failed to connect {}: {}", id, message));
+                }
+            }
+        }
+
+        let fresh = driver.get_devices();
+        {
+            self.inner.lock().unwrap().devices_cache = fresh;
+        }
+        self.apply_saved_device_prefs();
+        self.sync_last_connected_ids();
+
+        let mut enable_sync = false;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let auto_align = inner
+                .sync_state
+                .get("autoAlign")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !outcome.connected.is_empty() && auto_align {
+                inner.sync_state.obj_set("enabled", Json::Bool(true));
+                enable_sync = true;
+            }
+        }
+        if enable_sync {
+            self.store.update(|s| {
+                if let Some(so) = s.get_mut("syncOptions") {
+                    so.obj_set("enabled", Json::Bool(true));
+                }
+            });
+            self.store.save(false);
+        }
+
+        self.recompute_sync(true)?;
+        self.emit_snapshot()?;
+        Ok(outcome)
+    }
+
+    pub fn disconnect_many(&self, device_ids: Vec<String>) -> Result<(), String> {
+        let driver = self.driver()?;
+        let unique = dedupe_filter(&device_ids);
+        let now = now_ms();
+
+        let engine = self.strong_self();
+        let mut handles = Vec::new();
+        for id in unique {
+            // Proximity cooldown so manually disconnected devices do not
+            // immediately auto-reconnect.
+            {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .proximity_cooldown
+                    .insert(id.clone(), now);
+            }
+            let driver = Arc::clone(&driver);
+            let inner_arc = Arc::clone(&self.inner);
+            let engine_for_log = engine.clone();
+            let handle = std::thread::Builder::new()
+                .name("polyblue-disconnect".to_string())
+                .spawn(move || match driver.disconnect_device(&id) {
+                    Ok(dev) => {
+                        {
+                            let mut inner = inner_arc.lock().unwrap();
+                            upsert_device(&mut inner.devices_cache, dev.clone());
+                            inner.drift.remove(&id);
+                        }
+                        let name = dev.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(e) = &engine_for_log {
+                            e.log("info", &format!("Disconnected {}.", name));
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(e) = &engine_for_log {
+                            e.log("warn", &format!("Disconnect error on {}: {}", id, message));
+                        }
+                    }
+                });
+            if let Ok(h) = handle {
+                handles.push(h);
+            }
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+
+        let fresh = driver.get_devices();
+        {
+            self.inner.lock().unwrap().devices_cache = fresh;
+        }
+        self.apply_saved_device_prefs();
+        self.sync_last_connected_ids();
+        self.recompute_sync(true)?;
+        self.emit_snapshot()?;
+        Ok(())
+    }
+
+    pub fn pair_device(&self, device_id: &str) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let updated = driver.pair_device(device_id)?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            upsert_device(&mut inner.devices_cache, updated.clone());
+        }
+        let name = updated.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        self.log("info", &format!("Paired & trusted {}.", name));
+        self.emit_device_updated(&updated);
+        Ok(updated)
+    }
+
+    pub fn remove_device(&self, device_id: &str) -> Result<(), String> {
+        let driver = self.driver()?;
+        driver.remove_device(device_id)?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.devices_cache.retain(|d| d.dev_id() != device_id);
+            inner.drift.remove(device_id);
+        }
+        self.store.update(|s| {
+            if let Some(prefs) = s.get_mut("devicePrefs") {
+                if let Json::Obj(entries) = prefs {
+                    entries.retain(|(k, _)| k != device_id);
+                }
+            }
+            if let Some(ids) = s.get_mut("lastConnectedIds").and_then(|v| v.as_arr_mut()) {
+                ids.retain(|x| x.as_str() != Some(device_id));
+            }
+        });
+        self.store.save(false);
+        self.recompute_sync(true)?;
+        let mut payload = Json::new_obj();
+        payload.obj_set("id", Json::str(device_id));
+        self.emit(&event_obj("device:removed", payload));
+        let adapter = driver.get_adapter_info();
+        self.emit(&event_obj("adapter:updated", adapter));
+        Ok(())
+    }
+
+    pub fn register_external_device(&self, input: &Json) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let dev = driver.register_external_device(input)?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            upsert_device(&mut inner.devices_cache, dev.clone());
+        }
+        let name = dev.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        self.log("info", &format!("Registered live Web Bluetooth device: {}.", name));
+        self.emit_snapshot()?;
+        Ok(dev)
+    }
+
+    pub fn update_device_audio(&self, device_id: &str, patch: &Json) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let mut volume_action: Option<(f64, bool)> = None;
+        let mut codec_action: Option<String> = None;
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(idx) = inner.devices_cache.iter().position(|d| d.dev_id() == device_id) else {
+                return Err(format!("Device {} not found", device_id));
+            };
+            let dev = &mut inner.devices_cache[idx];
+
+            if let Some(Json::Bool(b)) = patch.get("favorite") {
+                dev.obj_set("favorite", Json::Bool(*b));
+            }
+
+            if patch.get("alias").is_some() {
+                let cleaned = match patch.get("alias") {
+                    Some(Json::Str(s)) => s.trim().to_string(),
+                    _ => String::new(),
+                };
+                if cleaned.is_empty() {
+                    remove_key(dev, "alias");
+                } else {
+                    dev.obj_set("alias", Json::str(cleaned));
+                }
+            }
+
+            if patch.get("proximity").is_some() {
+                let empty = Json::new_obj();
+                let prox_patch = match patch.get("proximity") {
+                    Some(p @ Json::Obj(_)) => p.clone(),
+                    _ => empty,
+                };
+                let mut next = dev
+                    .get("proximity")
+                    .cloned()
+                    .unwrap_or_else(|| proximity_state(-62.0, -88.0));
+                if let Some(Json::Bool(b)) = prox_patch.get("enabled") {
+                    next.obj_set("enabled", Json::Bool(*b));
+                }
+                if let Some(Json::Bool(b)) = prox_patch.get("autoReconnect") {
+                    next.obj_set("autoReconnect", Json::Bool(*b));
+                }
+                if let Some(ac) = finite(prox_patch.get("autoConnectRssi")) {
+                    next.obj_set("autoConnectRssi", Json::Num(clamp(js_round(ac), -90.0, -30.0)));
+                }
+                if let Some(ad) = finite(prox_patch.get("autoDisconnectRssi")) {
+                    next.obj_set("autoDisconnectRssi", Json::Num(clamp(js_round(ad), -100.0, -55.0)));
+                }
+                // Prevent hysteresis inversion (disconnect >= connect threshold).
+                let ac = next.get("autoConnectRssi").and_then(|v| v.as_f64()).unwrap_or(-62.0);
+                let ad = next.get("autoDisconnectRssi").and_then(|v| v.as_f64()).unwrap_or(-88.0);
+                if ad > ac - 5.0 {
+                    next.obj_set("autoDisconnectRssi", Json::Num((ac - 5.0).max(-100.0)));
+                }
+                dev.obj_set("proximity", next);
+            }
+
+            let vol_num = finite(patch.get("volume"));
+            let muted_patch = match patch.get("muted") {
+                Some(Json::Bool(b)) => Some(*b),
+                _ => None,
+            };
+            if vol_num.is_some() || muted_patch.is_some() {
+                let cur_vol = audio_get_f64(dev, "volume");
+                let cur_muted = dev
+                    .get("audio")
+                    .and_then(|a| a.get("muted"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let vol = clamp(js_round(vol_num.unwrap_or(cur_vol)), 0.0, 100.0);
+                let muted_v = muted_patch.unwrap_or(cur_muted);
+                audio_set(dev, "volume", Json::Num(vol));
+                audio_set(dev, "muted", Json::Bool(muted_v));
+                volume_action = Some((vol, muted_v));
+            }
+
+            if let Some(Json::Bool(b)) = patch.get("solo") {
+                audio_set(dev, "solo", Json::Bool(*b));
+            }
+
+            if let Some(routing) = patch.get("routing").and_then(|v| v.as_str()) {
+                if VALID_ROUTING.contains(&routing) {
+                    audio_set(dev, "routing", Json::str(routing));
+                }
+            }
+
+            if let Some(offset) = finite(patch.get("manualOffsetMs")) {
+                let stepped = clamp(js_round(offset * 10.0) / 10.0, -250.0, 250.0);
+                audio_set(dev, "manualOffsetMs", Json::Num(stepped));
+            }
+
+            if let Some(eq_patch) = patch.get("eq") {
+                let preset_str = eq_patch.get("preset").and_then(|v| v.as_str()).unwrap_or("");
+                if !preset_str.is_empty() && preset_str != "custom" {
+                    if let Some(preset) = eq_preset(preset_str) {
+                        let eq = eq_obj(preset.id, preset.bass_db, preset.mid_db, preset.treble_db);
+                        audio_set(dev, "eq", eq);
+                    } else {
+                        apply_custom_eq(dev, eq_patch);
+                    }
+                } else {
+                    apply_custom_eq(dev, eq_patch);
+                }
+            }
+
+            if let Some(codec) = patch.get("codec").and_then(|v| v.as_str()) {
+                let supported = dev
+                    .get("audio")
+                    .and_then(|a| a.get("supportedCodecs"))
+                    .and_then(|v| v.as_arr())
+                    .map(|arr| arr.iter().any(|c| c.as_str() == Some(codec)))
+                    .unwrap_or(false);
+                if supported {
+                    codec_action = Some(codec.to_string());
+                }
+            }
+        }
+
+        if let Some((vol, muted)) = volume_action {
+            let _ = driver.set_device_volume(device_id, vol, muted);
+        }
+
+        if let Some(codec) = &codec_action {
+            let _ = driver.set_device_codec(device_id, codec);
+            let spec = codec_spec(codec);
+            let name = {
+                let mut inner = self.inner.lock().unwrap();
+                let pos = inner.devices_cache.iter().position(|d| d.dev_id() == device_id);
+                match pos {
+                    Some(idx) => {
+                        let dev = &mut inner.devices_cache[idx];
+                        audio_set(dev, "codec", Json::str(codec.as_str()));
+                        audio_set(dev, "intrinsicLatencyMs", Json::Num(spec.base_latency_ms));
+                        if dev.dev_connected() {
+                            dev.obj_set("bitrateKbps", Json::Num(spec.bitrate_kbps));
+                        }
+                        dev.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                    }
+                    None => String::new(),
+                }
+            };
+            self.log(
+                "sync",
+                &format!(
+                    "Switched {} codec to {} (native {}ms).",
+                    name,
+                    spec.label,
+                    format_num(spec.base_latency_ms)
+                ),
+            );
+        }
+
+        let final_dev = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .devices_cache
+                .iter()
+                .find(|d| d.dev_id() == device_id)
+                .cloned()
+                .ok_or_else(|| format!("Device {} not found", device_id))?
+        };
+        self.save_device_pref(&final_dev);
+
+        let affects_sync = patch.get("codec").is_some()
+            || patch.get("manualOffsetMs").is_some()
+            || patch.get("routing").is_some();
+        if affects_sync {
+            self.recompute_sync(true)?;
+            let others: Vec<Json> = {
+                let inner = self.inner.lock().unwrap();
+                inner
+                    .devices_cache
+                    .iter()
+                    .filter(|d| d.dev_connected() && d.audio_supports_audio() && d.dev_id() != device_id)
+                    .cloned()
+                    .collect()
+            };
+            for other in &others {
+                self.emit_device_updated(other);
+            }
+        }
+
+        self.emit_device_updated(&final_dev);
+        if patch.get("codec").is_some() {
+            let adapter = driver.get_adapter_info();
+            self.emit(&event_obj("adapter:updated", adapter));
+        }
+        Ok(final_dev)
+    }
+
+    pub fn update_sync_config(&self, patch: &Json) -> Result<Json, String> {
+        let driver = self.driver()?;
+        let mut updated_ids: Vec<String> = Vec::new();
+        let mut volume_actions: Vec<(String, f64, bool, Json)> = Vec::new();
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let prev_master_vol = inner
+                .sync_state
+                .get("masterVolume")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+
+            for key in ["enabled", "autoAlign", "driftCorrection", "linkedVolume"] {
+                if let Some(Json::Bool(b)) = patch.get(key) {
+                    inner.sync_state.obj_set(key, Json::Bool(*b));
+                }
+            }
+            if let Some(buf) = finite(patch.get("safetyBufferMs")) {
+                inner
+                    .sync_state
+                    .obj_set("safetyBufferMs", Json::Num(clamp(js_round(buf), 0.0, 80.0)));
+            }
+
+            if let Some(mv) = finite(patch.get("masterVolume")) {
+                let next_vol = clamp(js_round(mv), 0.0, 100.0);
+                inner.sync_state.obj_set("masterVolume", Json::Num(next_vol));
+                let linked = inner
+                    .sync_state
+                    .get("linkedVolume")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if linked && next_vol != prev_master_vol {
+                    let delta = next_vol - prev_master_vol;
+                    for dev in inner.devices_cache.iter_mut() {
+                        if dev.dev_connected() && dev.audio_supports_audio() {
+                            let cur = audio_get_f64(dev, "volume");
+                            let new_vol = clamp(js_round(cur + delta), 0.0, 100.0);
+                            let muted = dev
+                                .get("audio")
+                                .and_then(|a| a.get("muted"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            audio_set(dev, "volume", Json::Num(new_vol));
+                            let id = dev.dev_id();
+                            volume_actions.push((id.clone(), new_vol, muted, dev.clone()));
+                            if !updated_ids.contains(&id) {
+                                updated_ids.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (id, vol, muted, dev_clone) in &volume_actions {
+            let _ = driver.set_device_volume(id, *vol, *muted);
+            self.save_device_pref(dev_clone);
+        }
+
+        self.persist_sync_options();
+
+        let sync_plan_changed = patch.get("enabled").is_some() || patch.get("safetyBufferMs").is_some();
+        if sync_plan_changed {
+            self.recompute_sync(true)?;
+            let inner = self.inner.lock().unwrap();
+            for dev in inner.devices_cache.iter() {
+                if dev.dev_connected() && dev.audio_supports_audio() {
+                    let id = dev.dev_id();
+                    if !updated_ids.contains(&id) {
+                        updated_ids.push(id);
+                    }
+                }
+            }
+        } else {
+            let sync_copy = self.inner.lock().unwrap().sync_state.clone();
+            self.emit(&event_obj("sync:updated", sync_copy));
+        }
+
+        for id in &updated_ids {
+            let dev_clone = {
+                let inner = self.inner.lock().unwrap();
+                inner.devices_cache.iter().find(|d| &d.dev_id() == id).cloned()
+            };
+            if let Some(dev) = dev_clone {
+                self.emit_device_updated(&dev);
+            }
+        }
+
+        Ok(self.inner.lock().unwrap().sync_state.clone())
+    }
+
+    pub fn auto_align_all(&self) -> Result<Json, String> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.sync_state.obj_set("enabled", Json::Bool(true));
+            inner.sync_state.obj_set("autoAlign", Json::Bool(true));
+        }
+        self.persist_sync_options();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.drift.clear();
+            inner.sync_state.obj_set("calibratedAt", Json::Num(now_ms() as f64));
+        }
+        self.recompute_sync(true)?;
+
+        let (active_count, target, max_err) = {
+            let inner = self.inner.lock().unwrap();
+            let count = inner
+                .devices_cache
+                .iter()
+                .filter(|d| d.dev_connected() && d.audio_supports_audio())
+                .count();
+            let target = inner
+                .sync_state
+                .get("masterTargetLatencyMs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let err = inner
+                .sync_state
+                .get("maxPhaseErrorMs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            (count, target, err)
+        };
+        self.log(
+            "sync",
+            &format!(
+                "Auto-Aligned {} active audio outputs to {}ms master clock (Δ {}ms).",
+                active_count,
+                format_num(target),
+                format_num(max_err)
+            ),
+        );
+        self.emit_snapshot()?;
+        Ok(self.inner.lock().unwrap().sync_state.clone())
+    }
+
+    pub fn recompute_sync(&self, apply_to_driver: bool) -> Result<(), String> {
+        let (delays, routing, sync_copy) = {
+            let mut inner = self.inner.lock().unwrap();
+            let enabled = inner
+                .sync_state
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let safety = inner
+                .sync_state
+                .get("safetyBufferMs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let plan = compute_sync_plan(&inner.devices_cache, enabled, safety);
+
+            if let Some(v) = plan.get("masterTargetLatencyMs") {
+                inner.sync_state.obj_set("masterTargetLatencyMs", v.clone());
+            }
+            if let Some(v) = plan.get("maxPhaseErrorMs") {
+                inner.sync_state.obj_set("maxPhaseErrorMs", v.clone());
+            }
+            if let Some(v) = plan.get("syncLocked") {
+                inner.sync_state.obj_set("syncLocked", v.clone());
+            }
+
+            let solutions = plan.get("solutions").cloned().unwrap_or_else(Json::new_obj);
+            let mut delays: Vec<(String, f64)> = Vec::new();
+            let mut routing: Vec<(String, String)> = Vec::new();
+            for dev in inner.devices_cache.iter_mut() {
+                let id = dev.dev_id();
+                if let Some(sol) = solutions.get(&id) {
+                    let applied = sol.get("appliedDelayMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let effective = sol.get("effectiveLatencyMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let phase_delta = sol.get("phaseDeltaMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    audio_set(dev, "appliedDelayMs", Json::Num(applied));
+                    audio_set(dev, "effectiveLatencyMs", Json::Num(effective));
+                    audio_set(dev, "phaseDeltaMs", Json::Num(phase_delta));
+                    delays.push((id.clone(), applied));
+                    let routing_str = dev
+                        .get("audio")
+                        .and_then(|a| a.get("routing"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("stereo")
+                        .to_string();
+                    routing.push((id, routing_str));
+                } else {
+                    let intrinsic = audio_get_f64(dev, "intrinsicLatencyMs");
+                    audio_set(dev, "appliedDelayMs", Json::Num(0.0));
+                    audio_set(dev, "effectiveLatencyMs", Json::Num(intrinsic));
+                    audio_set(dev, "phaseDeltaMs", Json::Num(0.0));
+                }
+            }
+            (delays, routing, inner.sync_state.clone())
+        };
+
+        if apply_to_driver {
+            if let Ok(driver) = self.driver() {
+                let _ = driver.apply_sync_delays(&delays, &routing);
+            }
+        }
+
+        self.emit(&event_obj("sync:updated", sync_copy));
+        Ok(())
+    }
+
+    pub fn create_group(&self, input: &Json) -> Result<Json, String> {
+        let members = sanitize_group_members(input.get("members"));
+        if members.is_empty() {
+            return Err("Scene must contain at least one valid device member.".to_string());
+        }
+        let name_raw = input.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let name = if name_raw.trim().is_empty() {
+            "Untitled Scene".to_string()
+        } else {
+            name_raw.trim().to_string()
+        };
+        let description = input
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let accent = input
+            .get("accent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cyan")
+            .to_string();
+        let now = now_ms();
+
+        // TS spread order: {...input(name, description, accent, members), name, members, id, createdAt, lastActivatedAt}
+        let mut group = Json::new_obj();
+        group.obj_set("name", Json::str(name.clone()));
+        group.obj_set("description", Json::str(description));
+        group.obj_set("accent", Json::str(accent));
+        group.obj_set("members", Json::Arr(members.clone()));
+        group.obj_set("id", Json::str(new_group_id(now)));
+        group.obj_set("createdAt", Json::Num(now as f64));
+        group.obj_set("lastActivatedAt", Json::Null);
+
+        self.store.update(|s| {
+            if let Some(groups) = s.get_mut("groups").and_then(|v| v.as_arr_mut()) {
+                groups.push(group.clone());
+            }
+        });
+        self.store.save(false);
+        self.log(
+            "info",
+            &format!("Created device scene \"{}\" ({} devices).", name, members.len()),
+        );
+        let groups = self
+            .store
+            .get()
+            .get("groups")
+            .cloned()
+            .unwrap_or_else(|| Json::Arr(vec![]));
+        self.emit(&event_obj("groups:updated", groups));
+        Ok(group)
+    }
+
+    pub fn delete_group(&self, group_id: &str) -> Result<(), String> {
+        let removed_name = {
+            let state = self.store.get();
+            let groups = state.get("groups").and_then(|v| v.as_arr());
+            let found = groups.and_then(|gs| {
+                gs.iter()
+                    .find(|g| g.get("id").and_then(|v| v.as_str()) == Some(group_id))
+            });
+            match found {
+                Some(g) => g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                None => return Err(format!("Group {} not found", group_id)),
+            }
+        };
+        self.store.update(|s| {
+            if let Some(groups) = s.get_mut("groups").and_then(|v| v.as_arr_mut()) {
+                groups.retain(|g| g.get("id").and_then(|v| v.as_str()) != Some(group_id));
+            }
+        });
+        self.store.save(false);
+        self.log("info", &format!("Deleted device scene \"{}\".", removed_name));
+        let groups = self
+            .store
+            .get()
+            .get("groups")
+            .cloned()
+            .unwrap_or_else(|| Json::Arr(vec![]));
+        self.emit(&event_obj("groups:updated", groups));
+        Ok(())
+    }
+
+    pub fn activate_group(&self, group_id: &str, exclusive: bool) -> Result<Json, String> {
+        let group = {
+            let state = self.store.get();
+            state
+                .get("groups")
+                .and_then(|v| v.as_arr())
+                .and_then(|gs| {
+                    gs.iter()
+                        .find(|g| g.get("id").and_then(|v| v.as_str()) == Some(group_id))
+                        .cloned()
+                })
+                .ok_or_else(|| format!("Group {} not found", group_id))?
+        };
+        let members = group
+            .get("members")
+            .and_then(|v| v.as_arr())
+            .cloned()
+            .unwrap_or_default();
+        let member_ids: Vec<String> = members
+            .iter()
+            .filter_map(|m| m.get("deviceId").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        let group_name = group.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+        if exclusive {
+            let to_disconnect: Vec<String> = {
+                let inner = self.inner.lock().unwrap();
+                inner
+                    .devices_cache
+                    .iter()
+                    .filter(|d| d.dev_connected() && !member_ids.contains(&d.dev_id()))
+                    .map(|d| d.dev_id())
+                    .collect()
+            };
+            if !to_disconnect.is_empty() {
+                self.disconnect_many(to_disconnect)?;
+            }
+        }
+
+        self.log(
+            "info",
+            &format!(
+                "Launching scene \"{}\" ({} simultaneous devices)...",
+                group_name,
+                member_ids.len()
+            ),
+        );
+        self.connect_many(member_ids)?;
+
+        for member in &members {
+            let member_id = member
+                .get("deviceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let eligible = {
+                let inner = self.inner.lock().unwrap();
+                inner
+                    .devices_cache
+                    .iter()
+                    .find(|d| d.dev_id() == member_id)
+                    .map(|d| d.audio_supports_audio())
+                    .unwrap_or(false)
+            };
+            if !eligible {
+                continue;
+            }
+            let mut patch = Json::new_obj();
+            if let Some(v) = member.get("volume") {
+                patch.obj_set("volume", v.clone());
+            }
+            if let Some(v) = member.get("routing") {
+                patch.obj_set("routing", v.clone());
+            }
+            if let Some(v) = member.get("manualOffsetMs") {
+                patch.obj_set("manualOffsetMs", v.clone());
+            }
+            if let Some(v) = member.get("codec") {
+                patch.obj_set("codec", v.clone());
+            }
+            if let Some(v) = member.get("eq") {
+                patch.obj_set("eq", v.clone());
+            }
+            self.update_device_audio(&member_id, &patch)?;
+        }
+
+        let now = now_ms();
+        self.store.update(|s| {
+            if let Some(groups) = s.get_mut("groups").and_then(|v| v.as_arr_mut()) {
+                for g in groups.iter_mut() {
+                    if g.get("id").and_then(|v| v.as_str()) == Some(group_id) {
+                        g.obj_set("lastActivatedAt", Json::Num(now as f64));
+                    }
+                }
+            }
+        });
+        self.store.save(false);
+        self.recompute_sync(true)?;
+        self.emit_snapshot()?;
+
+        let refreshed = self
+            .store
+            .get()
+            .get("groups")
+            .and_then(|v| v.as_arr())
+            .and_then(|gs| {
+                gs.iter()
+                    .find(|g| g.get("id").and_then(|v| v.as_str()) == Some(group_id))
+                    .cloned()
+            })
+            .unwrap_or(group);
+        Ok(refreshed)
+    }
+
+    pub fn update_settings(&self, patch: &Json) -> Result<Json, String> {
+        let current = self.get_settings();
+        let current_mode = current
+            .get("driverMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let patch_mode = patch
+            .get("driverMode")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let driver_changed = patch_mode.is_some() && patch_mode.as_deref() != Some(current_mode.as_str());
+        let prev_watchdog = current
+            .get("watchdogIntervalMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2200.0);
+
+        self.store.update(|s| {
+            if let Some(settings) = s.get_mut("settings") {
+                if let Some(mode) = patch.get("driverMode").and_then(|v| v.as_str()) {
+                    if VALID_DRIVERS.contains(&mode) {
+                        settings.obj_set("driverMode", Json::str(mode));
+                    }
+                }
+                if let Some(Json::Bool(b)) = patch.get("lanRemoteEnabled") {
+                    settings.obj_set("lanRemoteEnabled", Json::Bool(*b));
+                }
+                if let Some(Json::Bool(b)) = patch.get("autoReconnectOnStartup") {
+                    settings.obj_set("autoReconnectOnStartup", Json::Bool(*b));
+                }
+                if let Some(stagger) = finite(patch.get("staggerPagingMs")) {
+                    settings.obj_set(
+                        "staggerPagingMs",
+                        Json::Num(clamp(js_round(stagger), 40.0, 600.0)),
+                    );
+                }
+                if let Some(watchdog) = finite(patch.get("watchdogIntervalMs")) {
+                    settings.obj_set(
+                        "watchdogIntervalMs",
+                        Json::Num(clamp(js_round(watchdog), 1000.0, 30000.0)),
+                    );
+                }
+            }
+        });
+        self.store.save(false);
+
+        let updated = self.get_settings();
+        let new_watchdog = updated
+            .get("watchdogIntervalMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2200.0);
+        if new_watchdog != prev_watchdog {
+            self.log(
+                "info",
+                &format!(
+                    "Updated telemetry & proximity watchdog cadence to {:.1}s.",
+                    new_watchdog / 1000.0
+                ),
+            );
+        }
+
+        if driver_changed {
+            if let Some(mode) = &patch_mode {
+                self.load_driver(mode)?;
+            }
+        }
+        self.emit_snapshot()?;
+        Ok(self.get_settings())
+    }
+
+    pub fn export_config(&self) -> Json {
+        self.store.export_config()
+    }
+
+    pub fn import_config(&self, incoming: &Json) -> Result<Json, String> {
+        let prev = self.store.get();
+        let prev_driver = prev
+            .get("settings")
+            .and_then(|s| s.get("driverMode"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        self.store.import_config(incoming);
+
+        let saved_sync = self
+            .store
+            .get()
+            .get("syncOptions")
+            .cloned()
+            .unwrap_or_else(Json::new_obj);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for key in ["enabled", "autoAlign", "driftCorrection", "safetyBufferMs", "masterVolume", "linkedVolume"] {
+                if let Some(v) = saved_sync.get(key) {
+                    inner.sync_state.obj_set(key, v.clone());
+                }
+            }
+        }
+
+        let next_settings = self.get_settings();
+        let next_driver = next_settings
+            .get("driverMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if next_driver != prev_driver {
+            self.load_driver(&next_driver)?;
+        } else {
+            self.apply_saved_device_prefs();
+            self.recompute_sync(true)?;
+        }
+
+        let snap = self.get_snapshot()?;
+        self.emit(&event_obj("snapshot", snap.clone()));
+        self.log("info", "Imported PolyBlue configuration profile.");
+        Ok(snap)
+    }
+
+    pub fn reset_to_defaults(&self) -> Result<Json, String> {
+        self.store.reset();
+        let saved_sync = self
+            .store
+            .get()
+            .get("syncOptions")
+            .cloned()
+            .unwrap_or_else(Json::new_obj);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let mut fresh = Json::new_obj();
+            for key in ["enabled", "autoAlign", "driftCorrection", "safetyBufferMs", "masterVolume", "linkedVolume"] {
+                if let Some(v) = saved_sync.get(key) {
+                    fresh.obj_set(key, v.clone());
+                }
+            }
+            fresh.obj_set("masterTargetLatencyMs", Json::Num(0.0));
+            fresh.obj_set("maxPhaseErrorMs", Json::Num(0.0));
+            fresh.obj_set("syncLocked", Json::Bool(true));
+            fresh.obj_set("calibratedAt", Json::Null);
+            inner.sync_state = fresh;
+            inner.drift.clear();
+            inner.proximity_cooldown.clear();
+        }
+        let mode = self
+            .get_settings()
+            .get("driverMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string();
+        self.load_driver(&mode)?;
+
+        let snap = self.get_snapshot()?;
+        self.emit(&event_obj("snapshot", snap.clone()));
+        self.log(
+            "info",
+            "Reset all PolyBlue settings, scenes, and calibrations to factory defaults.",
+        );
+        Ok(snap)
+    }
+
+    fn tick_telemetry(&self) {
+        struct BusyGuard(Arc<AtomicBool>);
+        impl Drop for BusyGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        if self.telemetry_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _guard = BusyGuard(Arc::clone(&self.telemetry_busy));
+        self.tick_telemetry_inner();
+    }
+
+    fn tick_telemetry_inner(&self) {
+        // Snapshot in-flight connection phases so polling never resets
+        // progress bars mid-handshake.
+        let in_flight: HashMap<String, (String, f64)> = {
+            let inner = self.inner.lock().unwrap();
+            let mut map = HashMap::new();
+            for id in &inner.connecting_ids {
+                if let Some(dev) = inner.devices_cache.iter().find(|d| &d.dev_id() == id) {
+                    let phase = dev.get("phase").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let progress = dev.get("phaseProgress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    map.insert(id.clone(), (phase, progress));
+                }
+            }
+            map
+        };
+
+        let driver = match self.driver() {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let mut updated = match driver.poll_telemetry() {
+            Ok(u) => u,
+            Err(_) => return,
+        };
+        for dev in updated.iter_mut() {
+            if let Some((phase, progress)) = in_flight.get(&dev.dev_id()) {
+                if !dev.dev_connected() {
+                    dev.obj_set("phase", Json::str(phase.as_str()));
+                    dev.obj_set("phaseProgress", Json::Num(*progress));
+                }
+            }
+        }
+
+        {
+            self.inner.lock().unwrap().devices_cache = updated;
+        }
+        self.apply_saved_device_prefs();
+
+        let now = now_ms();
+        let mut auto_connect_batch: Vec<String> = Vec::new();
+        let mut disconnect_batch: Vec<String> = Vec::new();
+        let mut warn_logs: Vec<String> = Vec::new();
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let drift_correction = inner
+                .sync_state
+                .get("driftCorrection")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            for idx in 0..inner.devices_cache.len() {
+                let (id, filtered_skew, cur_drift, prox_snapshot) = {
+                    let dev = &inner.devices_cache[idx];
+                    let id = dev.dev_id();
+                    let mut filtered_skew = None;
+                    if dev.dev_connected() && dev.audio_supports_audio() {
+                        let synthetic_offset =
+                            crate::domain::audio_get_f64(dev, "phaseDeltaMs")
+                                + crate::domain::audio_get_f64(dev, "clockDriftPpm") * 0.002;
+                        filtered_skew = Some(synthetic_offset);
+                    }
+                    let cur_drift = crate::domain::audio_get_f64(dev, "clockDriftPpm");
+                    let prox_enabled = dev
+                        .get("proximity")
+                        .and_then(|p| p.get("enabled"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let connecting = inner.connecting_ids.contains(&id);
+                    let snapshot = if prox_enabled && !connecting {
+                        Some((
+                            inner.proximity_cooldown.get(&id).copied().unwrap_or(0),
+                            dev.get("rssi").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                            dev.get("proximity")
+                                .and_then(|p| p.get("autoDisconnectRssi"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(-88.0),
+                            dev.get("proximity")
+                                .and_then(|p| p.get("autoConnectRssi"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(-62.0),
+                            dev.get("proximity")
+                                .and_then(|p| p.get("autoReconnect"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            dev.get("paired").and_then(|v| v.as_bool()).unwrap_or(false),
+                            dev.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            dev.dev_connected(),
+                        ))
+                    } else {
+                        None
+                    };
+                    (id, filtered_skew, cur_drift, snapshot)
+                };
+
+                if let Some(synthetic_offset) = filtered_skew {
+                    let estimator = inner
+                        .drift
+                        .entry(id.clone())
+                        .or_insert_with(KalmanDriftEstimator::new);
+                    let (_offset, skew) = estimator.update(synthetic_offset, now);
+                    if drift_correction {
+                        let blended = round2(cur_drift * 0.85 + skew * 0.15);
+                        let dev = &mut inner.devices_cache[idx];
+                        audio_set(dev, "clockDriftPpm", Json::Num(blended));
+                    }
+                }
+
+                // Bidirectional Proximity Watchdog
+                if let Some((last_act, rssi, auto_disconnect_rssi, auto_connect_rssi, auto_reconnect, paired, name, connected)) =
+                    prox_snapshot
+                {
+                    if connected && rssi <= auto_disconnect_rssi && now - last_act > 15_000 {
+                        inner.proximity_cooldown.insert(id.clone(), now);
+                        warn_logs.push(format!(
+                            "{} signal dropped to {} dBm; auto-pausing link.",
+                            name,
+                            format_num(rssi)
+                        ));
+                        disconnect_batch.push(id.clone());
+                    } else if !connected
+                        && paired
+                        && auto_reconnect
+                        && rssi >= auto_connect_rssi
+                        && now - last_act > 30_000
+                    {
+                        inner.proximity_cooldown.insert(id.clone(), now);
+                        auto_connect_batch.push(id.clone());
+                    }
+                }
+            }
+        }
+
+        for msg in &warn_logs {
+            self.log("warn", msg);
+        }
+
+        // Fire-and-forget proximity actions on detached threads (TS `void`).
+        if let Some(engine) = self.strong_self() {
+            for id in disconnect_batch {
+                let e = Arc::clone(&engine);
+                std::thread::Builder::new()
+                    .name("polyblue-proximity".to_string())
+                    .spawn(move || {
+                        let _ = e.disconnect_many(vec![id]);
+                    })
+                    .ok();
+            }
+            if !auto_connect_batch.is_empty() {
+                self.log(
+                    "info",
+                    &format!(
+                        "Proximity watchdog detected {} paired device(s) in range.",
+                        auto_connect_batch.len()
+                    ),
+                );
+                let e = Arc::clone(&engine);
+                std::thread::Builder::new()
+                    .name("polyblue-proximity".to_string())
+                    .spawn(move || {
+                        let _ = e.connect_many(auto_connect_batch);
+                    })
+                    .ok();
+            }
+        }
+
+        let _ = self.recompute_sync(false);
+        let _ = self.emit_snapshot();
+    }
+}
+
+fn apply_custom_eq(dev: &mut Json, eq_patch: &Json) {
+    let cur_bass = dev
+        .get("audio")
+        .and_then(|a| a.get("eq"))
+        .and_then(|e| e.get("bassDb"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let cur_mid = dev
+        .get("audio")
+        .and_then(|a| a.get("eq"))
+        .and_then(|e| e.get("midDb"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let cur_treble = dev
+        .get("audio")
+        .and_then(|a| a.get("eq"))
+        .and_then(|e| e.get("trebleDb"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let bass = finite(eq_patch.get("bassDb"))
+        .map(|v| clamp(v, -12.0, 12.0))
+        .unwrap_or(cur_bass);
+    let mid = finite(eq_patch.get("midDb"))
+        .map(|v| clamp(v, -12.0, 12.0))
+        .unwrap_or(cur_mid);
+    let treble = finite(eq_patch.get("trebleDb"))
+        .map(|v| clamp(v, -12.0, 12.0))
+        .unwrap_or(cur_treble);
+    audio_set(dev, "eq", eq_obj("custom", bass, mid, treble));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_engine() -> Arc<Engine> {
+        let dir = std::env::temp_dir().join(format!("polyblue-engine-test-{}", now_ms()));
+        let settings = {
+            let mut s = Json::new_obj();
+            s.obj_set("driverMode", Json::str("virtual"));
+            s.obj_set("autoReconnectOnStartup", Json::Bool(false));
+            s
+        };
+        let engine = Engine::new_arc(Some(dir), 4720, None);
+        engine.store.update(|st| {
+            st.obj_set("settings", settings.clone());
+        });
+        engine.initialize().expect("initialize");
+        engine
+    }
+
+    #[test]
+    fn virtual_boot_and_sync_lock() {
+        let engine = test_engine();
+        let snap = engine.get_snapshot().expect("snapshot");
+        let devices = snap.get("devices").unwrap().as_arr().unwrap();
+        // 9 seeds visible initially (Marshall + Xbox are discoverable-only)
+        assert!(devices.len() >= 9, "expected >=9 devices, got {}", devices.len());
+        let ids: Vec<String> = devices.iter().map(|d| d.dev_id()).collect();
+        assert!(ids.contains(&"7C:96:D2:4A:1B:88".to_string()));
+
+        let outcome = engine
+            .connect_many(vec![
+                "58:FC:C6:81:F0:2A".to_string(),
+                "2C:41:A1:67:C4:09".to_string(),
+                "D0:8A:55:77:8E:3C".to_string(),
+            ])
+            .expect("connect");
+        assert_eq!(outcome.failed.len(), 0);
+        assert_eq!(outcome.connected.len(), 3);
+
+        let snap = engine.get_snapshot().unwrap();
+        let sync = snap.get("sync").unwrap();
+        assert_eq!(sync.get("syncLocked").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(sync.get("maxPhaseErrorMs").and_then(|v| v.as_f64()), Some(0.0));
+        // Sony (pre-connected LDAC 196) sets the target: 196 + 12 = 208
+        assert_eq!(sync.get("masterTargetLatencyMs").and_then(|v| v.as_f64()), Some(208.0));
+        assert_eq!(snap.get("adapter").unwrap().get("activeLinks").and_then(|v| v.as_f64()), Some(6.0));
+    }
+
+    #[test]
+    fn default_scenes_exist() {
+        let engine = test_engine();
+        let snap = engine.get_snapshot().unwrap();
+        let groups = snap.get("groups").unwrap().as_arr().unwrap();
+        let party = groups.iter().find(|g| g.get("id").and_then(|v| v.as_str()) == Some("grp-party-stereo")).expect("party scene");
+        let members = party.get("members").unwrap().as_arr().unwrap();
+        assert_eq!(members[0].get("routing").and_then(|v| v.as_str()), Some("left"));
+        assert_eq!(members[0].get("deviceId").and_then(|v| v.as_str()), Some("58:FC:C6:81:F0:2A"));
+        assert_eq!(members[1].get("routing").and_then(|v| v.as_str()), Some("right"));
+    }
+
+    #[test]
+    fn auto_align_preserves_manual_offsets() {
+        let engine = test_engine();
+        engine
+            .update_device_audio(
+                "7C:96:D2:4A:1B:88",
+                &Json::parse(r#"{"manualOffsetMs":7.5}"#).unwrap(),
+            )
+            .unwrap();
+        let sync = engine.auto_align_all().unwrap();
+        assert_eq!(sync.get("enabled").and_then(|v| v.as_bool()), Some(true));
+        let snap = engine.get_snapshot().unwrap();
+        let sony = snap
+            .get("devices")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|d| d.dev_id() == "7C:96:D2:4A:1B:88")
+            .unwrap();
+        assert_eq!(
+            sony.get("audio").unwrap().get("manualOffsetMs").and_then(|v| v.as_f64()),
+            Some(7.5)
+        );
+    }
+
+    #[test]
+    fn codec_switch_respects_supported_list() {
+        let engine = test_engine();
+        // Sony supports LDAC/AAC/SBC — APTX_HD must be rejected silently.
+        let dev = engine
+            .update_device_audio("7C:96:D2:4A:1B:88", &Json::parse(r#"{"codec":"APTX_HD"}"#).unwrap())
+            .unwrap();
+        assert_eq!(
+            dev.get("audio").unwrap().get("codec").and_then(|v| v.as_str()),
+            Some("LDAC")
+        );
+        let dev = engine
+            .update_device_audio("7C:96:D2:4A:1B:88", &Json::parse(r#"{"codec":"AAC"}"#).unwrap())
+            .unwrap();
+        assert_eq!(
+            dev.get("audio").unwrap().get("codec").and_then(|v| v.as_str()),
+            Some("AAC")
+        );
+        assert_eq!(
+            dev.get("audio").unwrap().get("intrinsicLatencyMs").and_then(|v| v.as_f64()),
+            Some(148.0)
+        );
+    }
+
+    #[test]
+    fn unknown_device_errors_carry_not_found() {
+        let engine = test_engine();
+        let err = engine
+            .update_device_audio("00:11:22:33:44:55", &Json::new_obj())
+            .unwrap_err();
+        assert!(err.contains("not found"), "got: {}", err);
+        let err = engine.delete_group("grp-nope").unwrap_err();
+        assert!(err.contains("not found"), "got: {}", err);
+    }
+
+    #[test]
+    fn external_device_registers_on_virtual() {
+        let engine = test_engine();
+        let input = Json::parse(r#"{"id":"FE:ED:00:00:00:09","name":"Web Sensor","rssi":-44,"batteryLevel":55}"#).unwrap();
+        let dev = engine.register_external_device(&input).unwrap();
+        assert_eq!(dev.get("vendor").and_then(|v| v.as_str()), Some("Web Bluetooth BLE"));
+        assert_eq!(dev.get("batteryLevel").and_then(|v| v.as_f64()), Some(55.0));
+    }
+}
