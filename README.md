@@ -15,7 +15,7 @@
 <br />
 
 [![CI](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml/badge.svg)](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-1.1.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.2.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-06B6D4.svg?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-10B981.svg?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3B82F6.svg?style=flat-square&logo=typescript&logoColor=white)](tsconfig.base.json)
@@ -325,6 +325,31 @@ npm run dev
 
 Then open **http://localhost:5173**. Stop the running app with **Ctrl+C** in the terminal.
 
+#### Single-binary Rust daemon (alternative)
+
+The daemon and CLI also ship as a dependency-free Rust binary (std-only — no crates.io dependencies) with identical REST/WebSocket behaviour:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+./rust/target/release/polyblue            # daemon on :4720, serves the built UI
+./rust/target/release/polyblue status     # CLI client against a running daemon
+```
+
+Build the UI first (`npm run build`) so `packages/ui/dist` exists, or point `POLYBLUE_UI_DIR` at any static build. The TypeScript daemon under `packages/daemon` remains the reference implementation.
+
+#### PolyBlue 3D UI (HTML/CSS/JS + Three.js, no build step)
+
+An alternative front-end lives in [`ui3d/`](ui3d/index.html): hand-written HTML, CSS and vanilla-JS modules with a vendored Three.js scene (orbiting piconet core, device nodes on radar rings, latency beams coloured by phase error). Serve it from the Rust daemon:
+
+```bash
+POLYBLUE_UI_DIR=$PWD/ui3d ./rust/target/release/polyblue
+# then open http://localhost:4720
+```
+
+Three.js is vendored under `ui3d/vendor/` (`npm run vendor` inside `ui3d/` refreshes it after `npm install`).
+
+The 3D UI also includes an **RF Lab** card (simulated interference 0–100% on the virtual driver; sustained packet loss makes the engine automatically cap and later restore codec quality tiers), an **Engine Settings** card (driver mode hot-swap, LAN remote, auto-reconnect, stagger/watchdog cadences, and config export/import/reset), device search filtering, a phase-error sparkline, manual device creation, and per-device latency calibration from the inspector. Calibration is also available over the API: `POST /api/devices/:id/calibrate` stores a measured `audio.measuredLatencyMs` that overrides the nominal codec latency in sync planning until the codec changes; `POST /api/lab/interference {"level": 0.0–1.0}` drives the lab, and `POST /api/devices {"name": "…", "category": "speaker"}` creates a new virtual audio device. Version 1.2 adds a one-click **sync optimizer** (`POST /api/sync/optimize`, also the 3D UI's “Optimize Sync” button and `polyblue sync optimize` in the Rust CLI) that calibrates uncalibrated outputs, adopts the suggested safety buffer while drifting, and re-aligns the group; `GET /api/sync/analysis` reports the bottleneck device, its leave-one-out target and per-link A–D grades; and `GET /api/metrics` exposes daemon request counters. Static assets ≥4 KiB are served with a cached gzip variant when the client accepts it (the 675 KB Three.js bundle drops to ~135 KB on the wire).
+
 ---
 
 ### Platform-Specific Native Setup
@@ -414,6 +439,9 @@ Build standalone OS installers (`packages/desktop/package.json`):
 | `POLYBLUE_PORT` | `4720` | HTTP REST + WebSocket daemon port |
 | `POLYBLUE_DATA_DIR` | `~/.config/polyblue` | Persistent directory for scenes, latency trims, EQ, and device prefs |
 | `POLYBLUE_URL` | `http://127.0.0.1:4720` | Target daemon endpoint used by the `polyblue` CLI |
+| `POLYBLUE_API_TOKEN` | _(unset)_ | When set, `/api/*` (except `GET /api/health`) and `/ws` upgrades require this token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket) |
+| `POLYBLUE_TOKEN` | _(unset)_ | API token sent by the `polyblue` CLI |
+| `POLYBLUE_ALLOWED_HOSTS` | _(loopback/private only)_ | Extra comma-separated Host names accepted on API/WS traffic (DNS-rebinding defense) |
 | `POLYBLUE_UI_URL` | `http://127.0.0.1:4720` | Custom Studio UI URL for the Electron desktop wrapper |
 
 Open `http://<your-lan-ip>:4720` from any phone, tablet, or second computer on the same Wi-Fi network (exact URLs are shown automatically in **System → LAN Companion Remote**).
@@ -483,6 +511,10 @@ npm run cli -- doctor
 | `POST` | `/api/devices/:id/pair` | Pair and trust a Bluetooth device |
 | `DELETE` | `/api/devices/:id` | Unpair / forget a device and remove saved preferences |
 | `POST` | `/api/sync/auto-align` | Reset manual trims, clear drift accumulators, and phase-lock all outputs to `0.0 ms` |
+| `GET` | `/api/sync/analysis` | Bottleneck device, leave-one-out target, per-device latency shares and link grades (Rust daemon) |
+| `GET` | `/api/sync/stability` | Rolling per-tick stability analytics: phase/jitter/loss/confidence distributions and trend (Rust daemon) |
+| `POST` | `/api/sync/optimize` | Self-tune: calibrate uncalibrated outputs, adopt suggested safety buffer, re-align (Rust daemon) |
+| `GET` | `/api/metrics` | Daemon request counters, response bytes, error counts, WS subscribers, uptime (Rust daemon) |
 | `PATCH` | `/api/sync` | Toggle sync lock, Kalman drift correction, jitter buffer, and linked master volume |
 | `POST` | `/api/groups` | Create a multi-device Scene |
 | `POST` | `/api/groups/:id/activate` | Launch all devices in a Scene (`{ "exclusive": true }`) |
@@ -503,6 +535,7 @@ Pushes typed real-time events: `snapshot`, `device:updated`, `device:removed`, `
 
 - **100% Local Execution**: PolyBlue runs entirely on your own machine (`localhost` or your private LAN). No analytics, no telemetry beacons, no account sign-ins, and no external API calls.
 - **Strict Input & Hardware Safety**: All native Bluetooth shell arguments validate hardware MAC addresses (`isValidMacAddress`), escape audio card identifiers, and sanitize numeric API/CLI inputs against `NaN` or out-of-range values before touching OS drivers.
+- **Browser-Attack Hardening (Rust daemon)**: cross-origin "simple request" CSRF is rejected server-side (mutating calls from untrusted Origins need a custom header, a JSON content-type, or a valid token — things a forged form post cannot produce); API/WS traffic only accepts loopback/private/`POLYBLUE_ALLOWED_HOSTS` Host names (DNS-rebinding defense); optional token auth via `POLYBLUE_API_TOKEN` covers REST and WebSocket upgrades with throttled audit logging; non-loopback API/WS clients are rate-limited per IP (600 req/min → 429, and 10 auth failures trigger a 120 s lockout → 403) with counters in `/api/metrics`; HTML responses carry a strict Content-Security-Policy whose `script-src` allowlist is built from SHA-256 hashes of the page's own inline scripts (no `'unsafe-inline'` for scripts); responses also carry `X-Frame-Options: DENY`, a restrictive `Permissions-Policy`, `nosniff`, and `no-referrer`; static serving canonicalizes paths so symlinks cannot escape the UI root. Run `polyblue security` (or `GET /api/security`) for a live posture summary with recommendations.
 - **Hardened Electron Wrapper**: Context isolation is enabled (`contextIsolation: true`, `nodeIntegration: false`) with a minimal read-only preload bridge (`window.polyblueDesktop`).
 - **Responsible Disclosure**: See [SECURITY.md](SECURITY.md) for vulnerability reporting guidelines.
 

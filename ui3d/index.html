@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PolyBlue 3D — Simultaneous Multi-Device Bluetooth Sync Engine</title>
+<meta name="description" content="PolyBlue 3D command center: connect many Bluetooth devices at once and lock them to 0.0 ms phase difference." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='6' fill='%2338bdf8'/%3E%3Ccircle cx='16' cy='16' r='12' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Ccircle cx='28' cy='16' r='3' fill='%2334d399'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="./css/app.css" />
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.js",
+    "three/addons/": "./vendor/addons/"
+  }
+}
+</script>
+</head>
+<body>
+
+<!-- 3D viewport -->
+<canvas id="gl"></canvas>
+<div id="labels" aria-hidden="true"></div>
+<div id="vignette"></div>
+
+<!-- Loading curtain -->
+<div id="loader">
+  <div class="loader-core"></div>
+  <p>Establishing piconet uplink…</p>
+</div>
+
+<!-- Top bar -->
+<header id="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+    <div class="brand-text">
+      <h1>PolyBlue <em>3D</em></h1>
+      <p id="adapterSub">Connecting to daemon…</p>
+    </div>
+  </div>
+
+  <div class="topbar-stats">
+    <div class="stat">
+      <span class="stat-label">Driver</span>
+      <span class="badge" id="driverBadge">—</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">Links</span>
+      <strong id="linksStat">0/0</strong>
+    </div>
+    <div class="stat load-stat">
+      <span class="stat-label">Piconet load</span>
+      <div class="loadbar"><div id="loadFill"></div></div>
+      <strong id="loadStat">0%</strong>
+    </div>
+    <div class="stat">
+      <span class="stat-label">Sync target</span>
+      <strong id="syncTargetStat">0 ms</strong>
+    </div>
+    <div class="sync-pill" id="syncPill" data-state="unknown">
+      <span class="dot"></span><span id="syncPillText">SYNC…</span>
+    </div>
+  </div>
+
+  <div class="topbar-actions">
+    <button id="btnPower" class="btn btn-ghost" title="Toggle adapter power">⏻ Power</button>
+    <button id="btnScan" class="btn btn-primary" title="Scan for devices (8s)">◎ Scan</button>
+  </div>
+</header>
+
+<!-- Left: sync + scenes -->
+<aside id="leftPanel" class="panel">
+  <section class="card" id="syncCard">
+    <div class="card-head">
+      <h2>Zero-Drift Sync</h2>
+      <span class="chip" id="syncErrChip">Δ 0.0 ms</span>
+    </div>
+    <div class="sync-numbers">
+      <div><small>Master target</small><strong id="syncTarget">—</strong></div>
+      <div><small>Max phase err</small><strong id="syncErr">—</strong></div>
+      <div><small>Calibrated</small><strong id="syncCal">never</strong></div>
+    </div>
+    <label class="row"><span>Sync engine</span><input type="checkbox" id="setSyncEnabled" class="switch" /></label>
+    <label class="row"><span>Auto-align on connect</span><input type="checkbox" id="setAutoAlign" class="switch" /></label>
+    <label class="row"><span>Kalman drift correction</span><input type="checkbox" id="setDriftCorrection" class="switch" /></label>
+    <label class="row"><span>Safety buffer <output id="outSafety">12 ms</output></span></label>
+    <input type="range" id="setSafety" min="0" max="80" step="1" />
+    <label class="row"><span>Master volume <output id="outMasterVol">82%</output></span></label>
+    <input type="range" id="setMasterVol" min="0" max="100" step="1" />
+    <label class="row"><span>Linked volume</span><input type="checkbox" id="setLinkedVol" class="switch" /></label>
+    <button id="btnAlign" class="btn btn-emerald btn-block">⌖ Auto-Align All Outputs</button>
+    <button id="btnOptimize" class="btn btn-ghost btn-block">✦ Optimize Sync (calibrate + safety + align)</button>
+    <canvas id="syncSpark" width="264" height="44" aria-label="Phase error history"></canvas>
+    <p class="hint" id="syncAnalysis"></p>
+    <p class="hint" id="syncHint">Every active output is delayed to the slowest intrinsic latency + safety buffer, so all streams land on the same sample.</p>
+  </section>
+
+  <section class="card" id="scenesCard">
+    <div class="card-head"><h2>Scenes</h2><span class="chip" id="sceneCount">0</span></div>
+    <div id="sceneCreate">
+      <input type="text" id="sceneName" placeholder="Scene name (uses ✓ checked devices)" maxlength="48" />
+      <button id="btnCreateScene" class="btn btn-ghost btn-sm">＋ Create</button>
+    </div>
+    <label class="row small"><span>Exclusive (disconnect others)</span><input type="checkbox" id="sceneExclusive" class="switch" /></label>
+    <div id="sceneList"></div>
+  </section>
+
+  <section class="card" id="labCard">
+    <div class="card-head"><h2>RF Lab</h2><span class="chip" id="labChip">quiet</span></div>
+    <label class="row"><span>Interference <output id="outInterf">0%</output></span></label>
+    <input type="range" id="setInterference" min="0" max="100" step="1" />
+    <p class="hint">Simulated RF congestion (Virtual driver). Sustained packet loss triggers automatic codec-quality protection; clear the interference to recover full fidelity.</p>
+  </section>
+
+  <section class="card" id="settingsCard">
+    <div class="card-head"><h2>Engine Settings</h2></div>
+    <div class="field">
+      <label>Driver mode</label>
+      <select id="setDriverMode">
+        <option value="auto">Auto-detect</option>
+        <option value="linux">Linux · BlueZ + PipeWire</option>
+        <option value="windows">Windows · WinRT + WASAPI</option>
+        <option value="macos">macOS · CoreBluetooth + CoreAudio</option>
+        <option value="virtual">Virtual Radio Lab</option>
+      </select>
+    </div>
+    <label class="row"><span>LAN Companion Remote</span><input type="checkbox" id="setLanRemote" class="switch" /></label>
+    <label class="row"><span>Auto-reconnect on startup</span><input type="checkbox" id="setAutoReconnect" class="switch" /></label>
+    <label class="row"><span>Auto-calibrate latency on connect</span><input type="checkbox" id="setAutoCalibrate" class="switch" /></label>
+    <label class="row"><span>Auto safety buffer (self-governing)</span><input type="checkbox" id="setAutoSafety" class="switch" /></label>
+    <label class="row"><span>Stagger paging <output id="outStagger">140 ms</output></span></label>
+    <input type="range" id="setStagger" min="40" max="600" step="10" />
+    <label class="row"><span>Watchdog interval <output id="outWatchdog">2.2 s</output></span></label>
+    <input type="range" id="setWatchdog" min="1000" max="30000" step="100" />
+    <div class="field">
+      <label>API token <span class="hint-inline">(only if the daemon runs with POLYBLUE_API_TOKEN)</span></label>
+      <input type="password" id="setApiToken" placeholder="Leave blank when token auth is off" autocomplete="off" />
+    </div>
+    <div class="insp-actions">
+      <button id="btnSaveToken" class="btn btn-ghost btn-sm">Save token &amp; reload</button>
+      <button id="btnSecurity" class="btn btn-ghost btn-sm">Security posture</button>
+      <button id="btnExportCfg" class="btn btn-ghost btn-sm">⭳ Export</button>
+      <label class="btn btn-ghost btn-sm" for="cfgImportFile">⭱ Import</label>
+      <input type="file" id="cfgImportFile" accept="application/json,.json" hidden />
+      <button id="btnResetCfg" class="btn btn-ghost btn-sm btn-danger">Reset</button>
+    </div>
+    <p class="hint" id="securityPosture"></p>
+    <p class="hint">Export downloads the full persisted state (settings, scenes, per-device prefs). Import replaces it; Reset restores factory defaults.</p>
+  </section>
+</aside>
+
+<!-- Right: devices + inspector -->
+<aside id="rightPanel" class="panel">
+  <section class="card grow" id="devicesCard">
+    <div class="card-head">
+      <h2>Devices</h2>
+      <span class="chip" id="deviceCount">0</span>
+    </div>
+    <input type="text" id="deviceSearch" placeholder="Filter devices…" maxlength="40" />
+    <div class="bulk-bar">
+      <button id="btnBulkConnect" class="btn btn-primary btn-sm">Connect ✓</button>
+      <button id="btnBulkDisconnect" class="btn btn-ghost btn-sm">Disconnect ✓</button>
+      <button id="btnBulkStar" class="btn btn-ghost btn-sm" title="Toggle favorite on checked">★ Fav</button>
+      <button id="btnAddDevice" class="btn btn-ghost btn-sm" title="Add a device manually by name">+ Add</button>
+    </div>
+    <div id="addDeviceForm" class="add-form" hidden>
+      <label>Device name<input type="text" id="newDeviceName" maxlength="48" placeholder="e.g. Kitchen Speaker" /></label>
+      <label>Radio type
+        <select id="newDeviceType">
+          <option value="speaker">Speaker</option>
+          <option value="headphones">Headphones</option>
+          <option value="buds">Earbuds</option>
+          <option value="soundbar">Soundbar</option>
+          <option value="unknown">Other</option>
+        </select>
+      </label>
+      <div class="insp-actions">
+        <button id="newDeviceSave" class="btn btn-emerald btn-sm">Add device</button>
+        <button id="newDeviceCancel" class="btn btn-ghost btn-sm">Cancel</button>
+      </div>
+      <p class="hint">Creates a virtual device — usable when the Virtual driver is active; real drivers register hardware devices through discovery.</p>
+    </div>
+    <div id="deviceList" role="listbox" aria-label="Bluetooth devices"></div>
+  </section>
+
+  <section class="card" id="inspectorCard" hidden>
+    <div class="card-head">
+      <h2 id="inspTitle">Device</h2>
+      <button id="inspClose" class="icon-btn" title="Close (Esc)">✕</button>
+    </div>
+    <div id="inspectorBody"></div>
+  </section>
+</aside>
+
+<!-- Bottom-left: event log -->
+<section id="logCard" class="panel-card">
+  <button id="logToggle" class="log-head">Engine log <span id="logCaret">▾</span></button>
+  <div id="logList"></div>
+</section>
+
+<!-- Bottom-center: camera presets -->
+<nav id="camBar" aria-label="Camera views">
+  <button class="btn btn-ghost btn-sm" data-view="orbit">◉ Orbit</button>
+  <button class="btn btn-ghost btn-sm" data-view="top">⬒ Top</button>
+  <button class="btn btn-ghost btn-sm" data-view="core">◎ Core</button>
+  <button class="btn btn-ghost btn-sm" data-view="reset">⌂ Reset</button>
+  <span class="cam-hint">drag to orbit · scroll to zoom · click a node</span>
+</nav>
+
+<!-- Mobile panel toggles -->
+<div id="mobileBar">
+  <button class="btn btn-ghost btn-sm" id="mobLeft">Sync &amp; Scenes</button>
+  <button class="btn btn-ghost btn-sm" id="mobRight">Devices</button>
+</div>
+
+<div id="toasts" aria-live="polite"></div>
+
+<script type="module" src="./js/main.js"></script>
+</body>
+</html>

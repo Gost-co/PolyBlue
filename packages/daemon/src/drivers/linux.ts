@@ -195,13 +195,15 @@ export class LinuxBlueZDriver implements BluetoothDriver {
       const listOut = await this.runBtCtl(['devices']);
       const lines = listOut.split('\n').filter((line) => line.startsWith('Device '));
 
+      // Inspect devices concurrently — each inspection spawns `bluetoothctl`,
+      // so sequential awaits made the watchdog tick O(devices × process time).
+      const targets: Array<{ mac: string; name: string }> = [];
       for (const line of lines) {
         const match = line.match(/^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$/);
         if (!match) continue;
-        const mac = normalizeMacAddress(match[1]);
-        const name = match[2].trim();
-        await this.inspectDevice(mac, name);
+        targets.push({ mac: normalizeMacAddress(match[1]), name: match[2].trim() });
       }
+      await Promise.all(targets.map((t) => this.inspectDevice(t.mac, t.name)));
     } catch {
       // Keep last known device snapshot if polling fails transiently
     }

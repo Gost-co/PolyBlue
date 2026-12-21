@@ -474,18 +474,23 @@ function SettingToggleRow({
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
+  // NOTE: previously this row was a <label> wrapping a <button role="switch">.
+  // Clicking the label text forwarded a second click to the button, toggling
+  // twice (a visible no-op). The whole row is now a single switch button.
   return (
-    <label className="flex items-start justify-between gap-4 p-3 rounded-xl border border-slate-200/80 dark:border-[#1D283E] bg-slate-50/70 dark:bg-[#101725] cursor-pointer hover:border-cyan-500/35 transition-colors">
-      <div className="space-y-0.5">
-        <div className="text-xs font-semibold text-slate-900 dark:text-white">{title}</div>
-        <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">{desc}</div>
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        onClick={() => onChange(!checked)}
-        className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 cursor-pointer ${
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className="w-full flex items-start justify-between gap-4 p-3 rounded-xl border border-slate-200/80 dark:border-[#1D283E] bg-slate-50/70 dark:bg-[#101725] text-left cursor-pointer hover:border-cyan-500/35 transition-colors"
+    >
+      <span className="space-y-0.5">
+        <span className="block text-xs font-semibold text-slate-900 dark:text-white">{title}</span>
+        <span className="block text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">{desc}</span>
+      </span>
+      <span
+        className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ${
           checked ? 'bg-cyan-500' : 'bg-slate-300 dark:bg-slate-700'
         }`}
       >
@@ -494,7 +499,7 @@ function SettingToggleRow({
             checked ? 'translate-x-4' : 'translate-x-0'
           }`}
         />
-      </button>
-    </label>
+      </span>
+    </button>
   );
 }

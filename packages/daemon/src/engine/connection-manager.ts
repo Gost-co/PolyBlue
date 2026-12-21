@@ -652,7 +652,7 @@ export class PolyBlueEngine extends EventEmitter {
       ...input,
       name,
       members,
-      id: `grp-${Date.now().toString(36)}`,
+      id: `grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       createdAt: Date.now(),
       lastActivatedAt: null
     };
@@ -690,10 +690,10 @@ export class PolyBlueEngine extends EventEmitter {
     this.log('info', `Launching scene "${group.name}" (${memberIds.length} simultaneous devices)...`);
     await this.connectMany(memberIds);
 
-    for (const member of group.members) {
-      const dev = this.devicesCache.find((d) => d.id === member.deviceId);
-      if (!dev) continue;
-      if (dev.audio.supportsAudio) {
+    await Promise.all(
+      group.members.map(async (member) => {
+        const dev = this.devicesCache.find((d) => d.id === member.deviceId);
+        if (!dev || !dev.audio.supportsAudio) return;
         await this.updateDeviceAudio(dev.id, {
           volume: member.volume,
           routing: member.routing,
@@ -701,8 +701,8 @@ export class PolyBlueEngine extends EventEmitter {
           codec: member.codec,
           eq: member.eq
         });
-      }
-    }
+      })
+    );
 
     group.lastActivatedAt = Date.now();
     this.store.save();

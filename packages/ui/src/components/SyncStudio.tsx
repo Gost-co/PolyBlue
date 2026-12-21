@@ -80,6 +80,30 @@ export function SyncStudio({
     let phaseTime = 0;
     const smoothed = new Map<string, { phaseDeltaMs: number; amplitudeScale: number }>();
 
+    // Cache the CSS size via ResizeObserver instead of reading
+    // getBoundingClientRect() every frame (forced layout thrash at 60fps).
+    let cssW = canvas.clientWidth;
+    let cssH = canvas.clientHeight;
+    const applySize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.floor(cssW * dpr));
+      const targetH = Math.max(1, Math.floor(cssH * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    };
+    const resizeObserver = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) {
+        cssW = rect.width;
+        cssH = rect.height;
+        applySize();
+      }
+    });
+    resizeObserver.observe(canvas);
+    applySize();
+
     const render = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
       lastNow = now;
@@ -88,13 +112,6 @@ export function SyncStudio({
       phaseTime += dt * (playing ? 2.4 : 1.1);
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(1, Math.floor(rect.width * dpr));
-      const targetH = Math.max(1, Math.floor(rect.height * dpr));
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
 
       const w = canvas.width;
       const h = canvas.height;
@@ -228,7 +245,10 @@ export function SyncStudio({
     };
 
     rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      resizeObserver.disconnect();
+    };
   }, []);
 
   const routingOptions: Array<{ id: ChannelRouting; label: string }> = [

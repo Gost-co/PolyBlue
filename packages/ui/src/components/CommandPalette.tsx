@@ -146,7 +146,9 @@ export function CommandPalette({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return actions.slice(0, 10);
+    // Show everything (the list scrolls) — capping at 10 hid devices entirely
+    // until the user happened to search for them by name.
+    if (!q) return actions;
     return actions.filter(
       (a) =>
         a.label.toLowerCase().includes(q) ||
