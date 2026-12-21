@@ -18,6 +18,7 @@ Usage:
   polyblue sync offset <mac> <ms>        Set fine latency offset (-250 to +250 ms)
   polyblue sync analysis                 Show bottleneck device & leave-one-out target
   polyblue sync optimize                 Calibrate + adopt suggested safety + re-align
+  polyblue sync stability                Rolling phase/jitter/loss/confidence analytics
   polyblue metrics                       Show daemon request counters & uptime
   polyblue group list                    List saved multi-device scenes
   polyblue group run <group-id>          Launch all devices in a group simultaneously
@@ -351,14 +352,16 @@ fn dispatch(cmd: &str, args: &[String], client: &Client) -> Result<i32, String> 
                 jnum(m.get("uptimeSec"), "0")
             );
             println!(
-                "Requests {} (api {}, static {}) · bytes {} · 4xx {} · 5xx {} · WS subscribers {}",
+                "Requests {} (api {}, static {}) · bytes {} · 4xx {} · 5xx {} · WS subscribers {} · route avg {}ms max {}ms",
                 jnum(m.get("requestsTotal"), "0"),
                 jnum(m.get("apiRequests"), "0"),
                 jnum(m.get("staticRequests"), "0"),
                 jnum(m.get("responseBytes"), "0"),
                 jnum(m.get("clientErrors4xx"), "0"),
                 jnum(m.get("serverErrors5xx"), "0"),
-                jnum(m.get("wsSubscribers"), "0")
+                jnum(m.get("wsSubscribers"), "0"),
+                jnum(m.get("routeAvgMs"), "0"),
+                jnum(m.get("routeMaxMs"), "0")
             );
             Ok(0)
         }
@@ -543,8 +546,35 @@ fn dispatch(cmd: &str, args: &[String], client: &Client) -> Result<i32, String> 
                     }
                     Ok(0)
                 }
+                Some("stability") => {
+                    let s = client.request("GET", "/api/sync/stability", None)?;
+                    let stat_line = |label: &str, v: Option<&Json>| {
+                        let g = |k: &str| jnum(v.and_then(|x| x.get(k)), "0");
+                        println!(
+                            "{:<8} mean {}  p95 {}  max {}  last {}",
+                            label,
+                            g("mean"),
+                            g("p95"),
+                            g("max"),
+                            g("last")
+                        );
+                    };
+                    println!(
+                        "Samples {} over {}s · target {} ms · safety {} ms · phase trend {} ms/min",
+                        jnum(s.get("samples"), "0"),
+                        jnum(s.get("windowSeconds"), "0"),
+                        jnum(s.get("targetMs"), "0"),
+                        jnum(s.get("safetyBufferMs"), "0"),
+                        jnum(s.get("phaseTrendMsPerMin"), "0")
+                    );
+                    stat_line("phase", s.get("phaseErrorMs"));
+                    stat_line("jitter", s.get("jitterMs"));
+                    stat_line("loss", s.get("packetLossPct"));
+                    stat_line("confdnc", s.get("confidence"));
+                    Ok(0)
+                }
                 _ => Err(
-                    "Usage: polyblue sync align | polyblue sync offset <mac> <ms> | polyblue sync analysis | polyblue sync optimize"
+                    "Usage: polyblue sync align | polyblue sync offset <mac> <ms> | polyblue sync analysis | polyblue sync optimize | polyblue sync stability"
                         .to_string(),
                 ),
             }

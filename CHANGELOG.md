@@ -7,6 +7,7 @@ All notable changes to PolyBlue are documented in this file.
 ## [1.2.0] - 2026-12-21
 
 ### Added
+- Added self-governing sync intelligence: a live **sync confidence score** (`sync.syncConfidence`/`syncHealth`, A–D) in every snapshot penalizing residual phase error, jitter, packet loss and lab interference; rolling **stability analytics** (`GET /api/sync/stability`, CLI `polyblue sync stability`) with per-tick samples (180-deep) and mean/p95/max stats plus phase-error trend; and an opt-in **auto safety-buffer governor** (`autoSafetyBuffer` setting, 3D UI toggle) that raises the safety buffer under sustained group stress and decays it back toward lean values during calm stretches.
 - Added a one-click sync optimizer (`POST /api/sync/optimize`, 3D UI “Optimize Sync”, CLI `polyblue sync optimize`): calibrates every connected-but-uncalibrated audio device, adopts the suggested safety buffer while the group drifts, and re-aligns to the master clock — reporting each action and before/after analysis (idempotent when already optimal). Sync analysis now also scores every link (A–D grade from RSSI/jitter/packet loss), and the CLI gained `polyblue sync analysis` and `polyblue metrics`.
 - Added daemon observability: `GET /api/metrics` exposes process-lifetime request counters (total/API/static, response bytes, 4xx/5xx, live WebSocket subscribers) alongside driver/uptime health.
 - Added sync-group analysis (`GET /api/sync/analysis`): identifies the bottleneck device driving the master target, computes the leave-one-out target without it, per-device latency shares, and a safety-buffer suggestion while drifting. The 3D sync card shows the same bottleneck insight inline. Also added an `autoCalibrateOnConnect` engine setting: when enabled, freshly connected audio devices are latency-calibrated automatically (once, only if uncalibrated); both ship with toggles in the 3D Engine Settings card.
@@ -22,6 +23,7 @@ All notable changes to PolyBlue are documented in this file.
 - Added daemon HTTP hardening tests and an atomic-write persistence test (22 tests total, up from 17).
 
 ### Changed
+- Extended `/api/metrics` with route-handler latency (avg/max ms over all routed requests) so slowdowns are visible without external tooling.
 - Made static asset serving much lighter: compressible assets ≥4 KiB (JS/CSS/HTML/JSON/SVG) negotiate a cached gzip variant (`Content-Encoding: gzip`, generated once per file with the system gzip), cutting the vendored Three.js bundle from 675 KB to ~135 KB (−80%) on the wire for gzip-capable clients; identity serving and `Last-Modified` revalidation are unchanged.
 - Sped up snapshot serialization further: JSON string escaping now slice-copies unescaped runs instead of pushing char-by-char (~+40% sequential `/api/state` throughput, wire format identical).
 - Made `/api/health` much cheaper in the Rust daemon: it no longer builds a full adapter-info object (including the piconet-budget computation) per request — drivers now expose a direct `active_links()` count and the health path reads the driver mode string. Same-method pipelined A/B on loopback: ~165k → ~258k req/s (+56%), response payload unchanged.

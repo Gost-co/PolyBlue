@@ -18,7 +18,7 @@ use crate::drivers::virtual_driver::VirtualDriver;
 use crate::drivers::{upsert_device, BluetoothDriver};
 use crate::json::Json;
 use crate::store::{sanitize_group_members, StateStore};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
@@ -71,6 +71,17 @@ fn dedupe_filter(ids: &[String]) -> Vec<String> {
     out
 }
 
+/// One stability-history sample (recorded per telemetry tick).
+#[derive(Clone)]
+struct StabilitySample {
+    ts_ms: i64,
+    target_ms: f64,
+    phase_error_ms: f64,
+    avg_jitter_ms: f64,
+    avg_loss_pct: f64,
+    confidence: f64,
+}
+
 struct Inner {
     devices_cache: Vec<Json>,
     sync_state: Json,
@@ -86,8 +97,36 @@ struct Inner {
     tier_cap: HashMap<String, String>,
     rf_bad_ticks: u32,
     rf_good_ticks: u32,
+    /// Rolling sync-stability history (last ~180 ticks).
+    stability: VecDeque<StabilitySample>,
+    safety_bad_ticks: u32,
+    safety_good_ticks: u32,
     connecting_ids: HashSet<String>,
     proximity_cooldown: HashMap<String, i64>,
+}
+
+/// Group stress snapshot over connected audio outputs:
+/// (combined stress, avg |phase error|, avg jitter, avg packet loss).
+/// Stress folds phase error with jitter/loss so RF congestion counts even
+/// before it shows up as phase drift.
+fn group_stress(inner: &Inner) -> (f64, f64, f64, f64) {
+    let (mut phase, mut jitter, mut loss, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    for dev in inner.devices_cache.iter() {
+        if dev.dev_connected() && dev.audio_supports_audio() {
+            phase += audio_get_f64(dev, "phaseDeltaMs").abs();
+            jitter += dev.get("jitterMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            loss += dev
+                .get("packetLossPct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let (p, j, l) = (phase / n as f64, jitter / n as f64, loss / n as f64);
+    (p + j * 0.25 + l * 0.75, p, j, l)
 }
 
 /// Resolves effective codec quality tiers for connected audio devices.
@@ -287,6 +326,9 @@ impl Engine {
                 tier_cap: HashMap::new(),
                 rf_bad_ticks: 0,
                 rf_good_ticks: 0,
+                stability: VecDeque::new(),
+                safety_bad_ticks: 0,
+                safety_good_ticks: 0,
                 connecting_ids: HashSet::new(),
                 proximity_cooldown: HashMap::new(),
             })),
@@ -1759,6 +1801,183 @@ impl Engine {
         }
     }
 
+    /// Auto safety-buffer governor (opt-in `autoSafetyBuffer` setting):
+    /// sustained group stress raises the safety buffer in small steps;
+    /// a long calm stretch decays it 1ms at a time toward a 4ms floor so
+    /// overall latency stays lean without manual babysitting.
+    fn update_auto_safety(&self) {
+        let enabled = self
+            .get_settings()
+            .get("autoSafetyBuffer")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let (next, stress) = {
+            let mut inner = self.inner.lock().unwrap();
+            let (stress, ..) = group_stress(&inner);
+            let safety = inner
+                .sync_state
+                .get("safetyBufferMs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(12.0);
+            let next = if stress > 3.0 {
+                inner.safety_bad_ticks += 1;
+                inner.safety_good_ticks = 0;
+                if inner.safety_bad_ticks >= 2 && safety < 80.0 {
+                    inner.safety_bad_ticks = 0;
+                    let bump = stress.ceil().clamp(1.0, 5.0);
+                    Some(clamp(safety + bump, 0.0, 80.0))
+                } else {
+                    None
+                }
+            } else if stress <= 1.5 {
+                inner.safety_good_ticks += 1;
+                inner.safety_bad_ticks = 0;
+                if inner.safety_good_ticks >= 12 && safety > 4.0 {
+                    inner.safety_good_ticks = 0;
+                    Some((safety - 1.0).max(4.0))
+                } else {
+                    None
+                }
+            } else {
+                inner.safety_bad_ticks = 0;
+                inner.safety_good_ticks = 0;
+                None
+            };
+            (next, stress)
+        };
+        if let Some(next) = next {
+            let mut patch = Json::new_obj();
+            patch.obj_set("safetyBufferMs", Json::Num(next));
+            let _ = self.update_sync_config(&patch);
+            self.log(
+                "sync",
+                &format!(
+                    "Auto safety buffer adjusted to {}ms (group stress {:.1}).",
+                    format_num(next),
+                    stress
+                ),
+            );
+        }
+    }
+
+    /// Records one stability sample from current group state.
+    fn sample_stability(&self, now: i64) {
+        let mut inner = self.inner.lock().unwrap();
+        let (_, phase, jitter, loss) = group_stress(&inner);
+        let sample = StabilitySample {
+            ts_ms: now,
+            target_ms: inner
+                .sync_state
+                .get("masterTargetLatencyMs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            phase_error_ms: round2(phase),
+            avg_jitter_ms: round2(jitter),
+            avg_loss_pct: round2(loss),
+            confidence: inner
+                .sync_state
+                .get("syncConfidence")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+        };
+        inner.stability.push_back(sample);
+        while inner.stability.len() > 180 {
+            inner.stability.pop_front();
+        }
+    }
+
+    /// Rolling sync-stability analytics over the sampled tick history:
+    /// distribution stats for phase error / jitter / loss / confidence and
+    /// the phase-error trend per minute.
+    pub fn sync_stability(&self) -> Json {
+        let (samples, safety) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.stability.iter().cloned().collect::<Vec<_>>(),
+                inner
+                    .sync_state
+                    .get("safetyBufferMs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(12.0),
+            )
+        };
+
+        fn stats(values: &[f64]) -> Json {
+            let mut o = Json::new_obj();
+            if values.is_empty() {
+                for k in ["mean", "p95", "max", "min", "last"] {
+                    o.obj_set(k, Json::Num(0.0));
+                }
+                return o;
+            }
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let p95 = sorted[((values.len() as f64 - 1.0) * 0.95) as usize];
+            o.obj_set("mean", Json::Num(round2(mean)));
+            o.obj_set("p95", Json::Num(round2(p95)));
+            o.obj_set("max", Json::Num(round2(*sorted.last().unwrap())));
+            o.obj_set("min", Json::Num(round2(sorted[0])));
+            o.obj_set("last", Json::Num(round2(*values.last().unwrap())));
+            o
+        }
+
+        let pick = |f: &dyn Fn(&StabilitySample) -> f64| {
+            samples.iter().map(|s| f(s)).collect::<Vec<_>>()
+        };
+
+        // Least-squares phase-error slope (ms per minute).
+        let slope = if samples.len() >= 2 {
+            let t0 = samples[0].ts_ms as f64;
+            let xs: Vec<f64> = samples.iter().map(|s| (s.ts_ms as f64 - t0) / 60_000.0).collect();
+            let ys = pick(&|s| s.phase_error_ms);
+            let n = xs.len() as f64;
+            let mx = xs.iter().sum::<f64>() / n;
+            let my = ys.iter().sum::<f64>() / n;
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                num += (x - mx) * (y - my);
+                den += (x - mx) * (x - mx);
+            }
+            if den > 0.0 {
+                num / den
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let window_seconds = if samples.len() >= 2 {
+            round2((samples.last().unwrap().ts_ms - samples[0].ts_ms) as f64 / 1000.0)
+        } else {
+            0.0
+        };
+
+        let mut out = Json::new_obj();
+        out.obj_set("samples", Json::Num(samples.len() as f64));
+        out.obj_set("windowSeconds", Json::Num(window_seconds));
+        out.obj_set("safetyBufferMs", Json::Num(safety));
+        out.obj_set(
+            "targetMs",
+            Json::Num(
+                samples
+                    .last()
+                    .map(|s| round2(s.target_ms))
+                    .unwrap_or(0.0),
+            ),
+        );
+        out.obj_set("phaseErrorMs", stats(&pick(&|s| s.phase_error_ms)));
+        out.obj_set("jitterMs", stats(&pick(&|s| s.avg_jitter_ms)));
+        out.obj_set("packetLossPct", stats(&pick(&|s| s.avg_loss_pct)));
+        out.obj_set("confidence", stats(&pick(&|s| s.confidence)));
+        out.obj_set("phaseTrendMsPerMin", Json::Num(round2(slope)));
+        out
+    }
+
     /// Sets the lab RF-interference level (virtual driver simulation).
     pub fn set_lab_interference(&self, level: f64) -> Result<Json, String> {
         let driver = self.driver()?;
@@ -2126,6 +2345,40 @@ impl Engine {
                 inner.sync_state.obj_set("syncLocked", v.clone());
             }
 
+            // Sync confidence (0–100 + A–D grade): penalizes residual phase
+            // error, jitter, packet loss, and simulated RF interference.
+            // Computed from pre-plan device values so telemetry drift the
+            // plan is about to absorb still counts against the score.
+            {
+                let (_, avg_phase, avg_jitter, avg_loss) = group_stress(&inner);
+                let has_audio = inner
+                    .devices_cache
+                    .iter()
+                    .any(|d| d.dev_connected() && d.audio_supports_audio());
+                let mut confidence = 100.0
+                    - avg_phase.min(20.0) * 3.0
+                    - avg_jitter.min(12.0) * 2.0
+                    - avg_loss.min(12.0) * 2.5
+                    - inner.lab_interference * 10.0;
+                if !has_audio {
+                    confidence = 100.0;
+                } else if !enabled {
+                    confidence = confidence.min(40.0);
+                }
+                let confidence = round2(clamp(confidence, 0.0, 100.0));
+                let grade = if confidence >= 85.0 {
+                    "A"
+                } else if confidence >= 70.0 {
+                    "B"
+                } else if confidence >= 50.0 {
+                    "C"
+                } else {
+                    "D"
+                };
+                inner.sync_state.obj_set("syncConfidence", Json::Num(confidence));
+                inner.sync_state.obj_set("syncHealth", Json::str(grade));
+            }
+
             let solutions = plan.get("solutions").cloned().unwrap_or_else(Json::new_obj);
             let mut delays: Vec<(String, f64)> = Vec::new();
             let mut routing: Vec<(String, String)> = Vec::new();
@@ -2399,6 +2652,9 @@ impl Engine {
                 }
                 if let Some(Json::Bool(b)) = patch.get("autoCalibrateOnConnect") {
                     settings.obj_set("autoCalibrateOnConnect", Json::Bool(*b));
+                }
+                if let Some(Json::Bool(b)) = patch.get("autoSafetyBuffer") {
+                    settings.obj_set("autoSafetyBuffer", Json::Bool(*b));
                 }
                 if let Some(stagger) = finite(patch.get("staggerPagingMs")) {
                     settings.obj_set(
@@ -2713,8 +2969,10 @@ impl Engine {
         }
 
         self.update_rf_protection();
+        self.update_auto_safety();
         let _ = self.recompute_sync(false);
         self.apply_drift_compensation(&tick_skews, now);
+        self.sample_stability(now);
         let _ = self.emit_snapshot();
     }
 }
@@ -2797,6 +3055,53 @@ mod tests {
         // Sony (pre-connected LDAC 196) sets the target: 196 + 12 = 208
         assert_eq!(sync.get("masterTargetLatencyMs").and_then(|v| v.as_f64()), Some(208.0));
         assert_eq!(snap.get("adapter").unwrap().get("activeLinks").and_then(|v| v.as_f64()), Some(6.0));
+    }
+
+    #[test]
+    fn sync_confidence_and_stability_recorded() {
+        let engine = test_engine();
+        engine.tick_telemetry_inner();
+        let stability = engine.sync_stability();
+        let n = stability.get("samples").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        assert!(n >= 1.0, "expected at least one stability sample, got {n}");
+        let snap = engine.get_snapshot().expect("snapshot");
+        let sync = snap.get("sync").expect("sync state");
+        let conf = sync
+            .get("syncConfidence")
+            .and_then(|v| v.as_f64())
+            .expect("syncConfidence present after recompute");
+        assert!((0.0..=100.0).contains(&conf), "confidence in range: {conf}");
+        assert!(matches!(
+            sync.get("syncHealth").and_then(|v| v.as_str()),
+            Some("A" | "B" | "C" | "D")
+        ));
+    }
+
+    #[test]
+    fn auto_safety_governor_raises_buffer_under_stress() {
+        let engine = test_engine();
+        let mut patch = Json::new_obj();
+        patch.obj_set("autoSafetyBuffer", Json::Bool(true));
+        engine.update_settings(&patch).expect("enable governor");
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.sync_state.obj_set("safetyBufferMs", Json::Num(12.0));
+            inner.safety_bad_ticks = 1;
+            for dev in inner.devices_cache.iter_mut() {
+                if dev.dev_connected() && dev.audio_supports_audio() {
+                    dev.obj_set("jitterMs", Json::Num(14.0));
+                    dev.obj_set("packetLossPct", Json::Num(6.0));
+                }
+            }
+        }
+        engine.update_auto_safety();
+        let inner = engine.inner.lock().unwrap();
+        let safety = inner
+            .sync_state
+            .get("safetyBufferMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        assert!(safety > 12.0, "governor should raise safety under stress, got {safety}");
     }
 
     #[test]

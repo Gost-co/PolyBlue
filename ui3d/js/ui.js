@@ -264,6 +264,7 @@ export class UIPanels {
     $("setLanRemote").addEventListener("change", (e) => patchSettings({ lanRemoteEnabled: e.target.checked }));
     $("setAutoReconnect").addEventListener("change", (e) => patchSettings({ autoReconnectOnStartup: e.target.checked }));
     $("setAutoCalibrate").addEventListener("change", (e) => patchSettings({ autoCalibrateOnConnect: e.target.checked }));
+    $("setAutoSafety").addEventListener("change", (e) => patchSettings({ autoSafetyBuffer: e.target.checked }));
 
     const bindRange = (el, outId, fmt, key) => {
       el.addEventListener("pointerdown", () => { el.dataset.dragging = "1"; });
@@ -467,7 +468,10 @@ export class UIPanels {
         const b = sorted[0];
         const rest = sorted[1] ? baseOf(sorted[1]) : 0;
         const safety = s.safetyBufferMs ?? 12;
-        analysisEl.textContent = `Bottleneck: ${b.displayName || b.name} (${b.audio.codec}) at ${fmt1(baseOf(b))} ms sets the ${fmt1(s.masterTargetLatencyMs)} ms target — without it the group would lock at ~${fmt1(rest + (s.enabled ? safety : 0))} ms.`;
+        const conf = typeof s.syncConfidence === "number" && isFinite(s.syncConfidence)
+          ? ` Sync confidence ${fmt1(s.syncConfidence)} (${s.syncHealth || "?" }).`
+          : "";
+        analysisEl.textContent = `Bottleneck: ${b.displayName || b.name} (${b.audio.codec}) at ${fmt1(baseOf(b))} ms sets the ${fmt1(s.masterTargetLatencyMs)} ms target — without it the group would lock at ~${fmt1(rest + (s.enabled ? safety : 0))} ms.${conf}`;
       } else {
         analysisEl.textContent = "Connect an audio output to see which device drives the master target.";
       }
@@ -491,6 +495,7 @@ export class UIPanels {
     setCheck("setLanRemote", s.lanRemoteEnabled);
     setCheck("setAutoReconnect", s.autoReconnectOnStartup);
     setCheck("setAutoCalibrate", s.autoCalibrateOnConnect);
+    setCheck("setAutoSafety", s.autoSafetyBuffer);
     this.touchSlider($("setStagger"), s.staggerPagingMs ?? 140, $("outStagger"), (v) => `${fmtInt(v)} ms`);
     this.touchSlider($("setWatchdog"), s.watchdogIntervalMs ?? 2200, $("outWatchdog"), (v) => `${fmt1(v / 1000)} s`);
   }

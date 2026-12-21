@@ -298,6 +298,14 @@ fn sanitize_settings(raw: Option<&Json>, fallback: &Json) -> Json {
         "autoCalibrateOnConnect",
         Json::Bool(bool_or(raw.and_then(|r| r.get("autoCalibrateOnConnect")), fb_cal)),
     );
+    let fb_safety = fallback
+        .get("autoSafetyBuffer")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    s.obj_set(
+        "autoSafetyBuffer",
+        Json::Bool(bool_or(raw.and_then(|r| r.get("autoSafetyBuffer")), fb_safety)),
+    );
     s
 }
 
@@ -405,6 +413,7 @@ pub fn create_default_state() -> Json {
     settings.obj_set("autoReconnectOnStartup", Json::Bool(true));
     settings.obj_set("watchdogIntervalMs", Json::Num(2200.0));
     settings.obj_set("autoCalibrateOnConnect", Json::Bool(false));
+    settings.obj_set("autoSafetyBuffer", Json::Bool(false));
 
     let mut sync_options = Json::new_obj();
     sync_options.obj_set("enabled", Json::Bool(true));

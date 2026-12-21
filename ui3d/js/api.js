@@ -149,6 +149,7 @@ export class PolyBlueClient {
   autoAlign() { return this.request("POST", "/api/sync/auto-align", {}); }
   syncAnalysis() { return this.request("GET", "/api/sync/analysis"); }
   optimizeSync() { return this.request("POST", "/api/sync/optimize", {}); }
+  syncStability() { return this.request("GET", "/api/sync/stability"); }
   metrics() { return this.request("GET", "/api/metrics"); }
   createGroup(input) { return this.request("POST", "/api/groups", input); }
   activateGroup(id, exclusive) {

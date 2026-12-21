@@ -509,6 +509,7 @@ npm run cli -- doctor
 | `DELETE` | `/api/devices/:id` | Unpair / forget a device and remove saved preferences |
 | `POST` | `/api/sync/auto-align` | Reset manual trims, clear drift accumulators, and phase-lock all outputs to `0.0 ms` |
 | `GET` | `/api/sync/analysis` | Bottleneck device, leave-one-out target, per-device latency shares and link grades (Rust daemon) |
+| `GET` | `/api/sync/stability` | Rolling per-tick stability analytics: phase/jitter/loss/confidence distributions and trend (Rust daemon) |
 | `POST` | `/api/sync/optimize` | Self-tune: calibrate uncalibrated outputs, adopt suggested safety buffer, re-align (Rust daemon) |
 | `GET` | `/api/metrics` | Daemon request counters, response bytes, error counts, WS subscribers, uptime (Rust daemon) |
 | `PATCH` | `/api/sync` | Toggle sync lock, Kalman drift correction, jitter buffer, and linked master volume |

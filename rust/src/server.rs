@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BODY_LIMIT: usize = 1_048_576;
 
@@ -23,6 +23,18 @@ static METRICS_STATIC: AtomicU64 = AtomicU64::new(0);
 static METRICS_BYTES: AtomicU64 = AtomicU64::new(0);
 static METRICS_4XX: AtomicU64 = AtomicU64::new(0);
 static METRICS_5XX: AtomicU64 = AtomicU64::new(0);
+/// Route-handler latency (nanoseconds): cumulative, peak, and sample count
+/// for the avg/max route times exposed at `GET /api/metrics`.
+static METRICS_ROUTE_NS: AtomicU64 = AtomicU64::new(0);
+static METRICS_ROUTE_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static METRICS_ROUTE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn record_route_latency(started: Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
+    METRICS_ROUTE_NS.fetch_add(ns, Ordering::Relaxed);
+    METRICS_ROUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+    METRICS_ROUTE_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+}
 
 fn record_metrics(status: u16, bytes: u64, req: &Request) {
     METRICS_REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -598,7 +610,9 @@ fn handle_connection(
             break;
         }
 
+        let route_started = Instant::now();
         let resp = route(&req, &engine, &ui_dir, &cache);
+        record_route_latency(route_started);
         let keep = req.keep_alive() && !resp.force_close;
         let content_length_override = if req.method == "HEAD" { Some(resp.body.len()) } else { None };
         let mut resp = resp;
@@ -794,6 +808,23 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
             "wsSubscribers",
             Json::Num(engine.subscriber_count() as f64),
         );
+        let route_count = METRICS_ROUTE_COUNT.load(Ordering::Relaxed);
+        let route_avg_ms = if route_count > 0 {
+            METRICS_ROUTE_NS.load(Ordering::Relaxed) as f64 / route_count as f64 / 1_000_000.0
+        } else {
+            0.0
+        };
+        o.obj_set(
+            "routeAvgMs",
+            Json::Num((route_avg_ms * 1000.0).round() / 1000.0),
+        );
+        o.obj_set(
+            "routeMaxMs",
+            Json::Num(
+                (METRICS_ROUTE_MAX_NS.load(Ordering::Relaxed) as f64 / 1_000_000.0 * 1000.0).round()
+                    / 1000.0,
+            ),
+        );
         return Response::json(200, &o);
     }
     if segments == ["api", "state"] && (method == "GET" || method == "HEAD") {
@@ -943,6 +974,9 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
     }
     if segments == ["api", "sync", "analysis"] && method == "GET" {
         return Response::json(200, &engine.sync_analysis());
+    }
+    if segments == ["api", "sync", "stability"] && method == "GET" {
+        return Response::json(200, &engine.sync_stability());
     }
     if segments == ["api", "sync", "optimize"] && method == "POST" {
         return engine_result(engine.optimize_sync(), |o| Response::json(200, &o));
