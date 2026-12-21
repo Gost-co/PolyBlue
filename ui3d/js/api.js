@@ -167,6 +167,7 @@ export class PolyBlueClient {
   optimizeSync() { return this.request("POST", "/api/sync/optimize", {}); }
   syncStability() { return this.request("GET", "/api/sync/stability"); }
   metrics() { return this.request("GET", "/api/metrics"); }
+  securityPosture() { return this.request("GET", "/api/security"); }
   createGroup(input) { return this.request("POST", "/api/groups", input); }
   activateGroup(id, exclusive) {
     return this.request("POST", `/api/groups/${encodeURIComponent(id)}/activate`, { exclusive });

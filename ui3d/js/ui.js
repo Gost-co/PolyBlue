@@ -268,6 +268,21 @@ export class UIPanels {
 
     const tokenInput = $("setApiToken");
     if (tokenInput) tokenInput.value = getApiToken();
+    $("btnSecurity")?.addEventListener("click", async () => {
+      const r = await this.act(this.client.securityPosture());
+      const el = $("securityPosture");
+      if (r && el) {
+        const parts = [
+          `Token auth ${r.tokenAuthEnabled ? "ON" : "OFF"}`,
+          `LAN remote ${r.lanRemoteEnabled ? "ON" : "OFF"}`,
+          `Auth failures ${fmtInt(r.authFailures)}`,
+          `Rate-limited ${fmtInt(r.rateLimitedRequests)}`,
+          `Blocked IPs ${fmtInt(r.blockedIps)}`,
+          ...(r.recommendations || []),
+        ];
+        el.textContent = parts.join(" · ");
+      }
+    });
     $("btnSaveToken")?.addEventListener("click", () => {
       setApiToken(tokenInput?.value.trim() || "");
       this.toast("API token saved — reloading…", "ok");

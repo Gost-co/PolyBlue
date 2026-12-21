@@ -43,6 +43,90 @@ static API_TOKEN: OnceLock<String> = OnceLock::new();
 /// Extra allowed Host names (`POLYBLUE_ALLOWED_HOSTS`, comma-separated).
 static ALLOWED_HOSTS: OnceLock<Vec<String>> = OnceLock::new();
 static METRICS_AUTH_FAILURES: AtomicU64 = AtomicU64::new(0);
+static METRICS_RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
+
+/// Per-IP abuse limiter for non-loopback API/WS traffic: a 60s request
+/// window plus a failed-auth lockout. Loopback callers (local UI, CLI,
+/// tests, benchmarks) are exempt at the call site.
+struct IpEntry {
+    window_start: i64,
+    count: u32,
+    fail_window_start: i64,
+    fail_count: u32,
+    blocked_until: i64,
+}
+
+impl Default for IpEntry {
+    fn default() -> Self {
+        IpEntry {
+            window_start: 0,
+            count: 0,
+            fail_window_start: 0,
+            fail_count: 0,
+            blocked_until: 0,
+        }
+    }
+}
+
+struct IpRateLimiter {
+    entries: HashMap<IpAddr, IpEntry>,
+}
+
+impl IpRateLimiter {
+    fn new() -> Self {
+        IpRateLimiter {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn prune(&mut self, now: i64) {
+        if self.entries.len() > 4096 {
+            self.entries.retain(|_, e| {
+                e.blocked_until > now || e.window_start > now - 120_000 || e.fail_window_start > now - 120_000
+            });
+        }
+    }
+
+    /// Records one request; `Err(403)` while auth-locked, `Err(429)` when
+    /// the per-minute budget (600) is exhausted.
+    fn check(&mut self, ip: IpAddr, now: i64) -> Result<(), u16> {
+        self.prune(now);
+        let e = self.entries.entry(ip).or_default();
+        if e.blocked_until > now {
+            return Err(403);
+        }
+        if now - e.window_start >= 60_000 {
+            e.window_start = now;
+            e.count = 0;
+        }
+        e.count += 1;
+        if e.count > 600 {
+            return Err(429);
+        }
+        Ok(())
+    }
+
+    fn record_auth_failure(&mut self, ip: IpAddr, now: i64) {
+        let e = self.entries.entry(ip).or_default();
+        if now - e.fail_window_start >= 60_000 {
+            e.fail_window_start = now;
+            e.fail_count = 0;
+        }
+        e.fail_count += 1;
+        if e.fail_count >= 10 {
+            e.blocked_until = now + 120_000;
+        }
+    }
+
+    fn blocked_count(&self, now: i64) -> usize {
+        self.entries.values().filter(|e| e.blocked_until > now).count()
+    }
+}
+
+fn rate_limiter() -> &'static Mutex<IpRateLimiter> {
+    static LIMITER: OnceLock<Mutex<IpRateLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(IpRateLimiter::new()))
+}
 static LAST_AUTH_AUDIT_MS: AtomicI64 = AtomicI64::new(0);
 
 fn expected_token() -> &'static str {
@@ -162,6 +246,10 @@ fn csrf_blocked(req: &Request, allowed_origin: Option<&str>, token_valid: bool) 
 /// entry per minute so scanners can't flood subscribers).
 fn audit_auth_failure(engine: &Engine, remote: &SocketAddr) {
     let now = now_ms();
+    rate_limiter()
+        .lock()
+        .unwrap()
+        .record_auth_failure(remote.ip(), now);
     let mut last = LAST_AUTH_AUDIT_MS.load(Ordering::Relaxed);
     loop {
         if now - last < 60_000 {
@@ -276,6 +364,8 @@ struct CachedFile {
     bytes: Arc<[u8]>,
     /// Lazily generated gzip variant (only for compressible types >= 4 KiB).
     gz: Option<Arc<[u8]>>,
+    /// Strong ETag: quoted SHA-256 hex of `bytes`.
+    etag: String,
 }
 
 type StaticCache = Arc<Mutex<HashMap<PathBuf, Arc<CachedFile>>>>;
@@ -771,6 +861,23 @@ fn handle_connection(
             }
         }
 
+        // Per-IP rate limiting + auth lockout for non-loopback API/WS
+        // traffic (loopback stays exempt for local tooling/benchmarks).
+        if (req.path.starts_with("/api") || req.path == "/ws") && !is_loopback_remote(&req.remote) {
+            let verdict = rate_limiter().lock().unwrap().check(req.remote.ip(), now_ms());
+            if let Err(status) = verdict {
+                METRICS_RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+                let msg = if status == 403 {
+                    "Too many failed authentication attempts"
+                } else {
+                    "Rate limit exceeded"
+                };
+                let resp = Response::error(status, msg);
+                let _ = write_response(&mut writer, &req, resp, None, true);
+                break;
+            }
+        }
+
         // WebSocket upgrade (path /ws) — handled before the LAN gate because
         // the TS gate for sockets runs inside the ws connection handler.
         // Long-lived sockets get a dedicated thread so they never hold a
@@ -1030,6 +1137,10 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
             "authFailures",
             Json::Num(METRICS_AUTH_FAILURES.load(Ordering::Relaxed) as f64),
         );
+        o.obj_set(
+            "rateLimitedRequests",
+            Json::Num(METRICS_RATE_LIMITED.load(Ordering::Relaxed) as f64),
+        );
         let route_count = METRICS_ROUTE_COUNT.load(Ordering::Relaxed);
         let route_avg_ms = if route_count > 0 {
             METRICS_ROUTE_NS.load(Ordering::Relaxed) as f64 / route_count as f64 / 1_000_000.0
@@ -1046,6 +1157,66 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
                 (METRICS_ROUTE_MAX_NS.load(Ordering::Relaxed) as f64 / 1_000_000.0 * 1000.0).round()
                     / 1000.0,
             ),
+        );
+        return Response::json(200, &o);
+    }
+    if segments == ["api", "security"] && method == "GET" {
+        let (driver, active_links, sync_locked, uptime_sec) = engine
+            .health_fast()
+            .unwrap_or_else(|_| (String::new(), 0, false, 0));
+        let settings = engine.get_settings();
+        let lan_remote = settings
+            .get("lanRemoteEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut recommendations: Vec<String> = Vec::new();
+        if token_required() {
+            recommendations.push("Token auth is enabled: keep POLYBLUE_API_TOKEN private and rotate it if a client is lost.".to_string());
+        } else if lan_remote {
+            recommendations.push("LAN Companion Remote is reachable by any device on your network without a token. Set POLYBLUE_API_TOKEN, or disable LAN remote in Settings if you only use this machine.".to_string());
+        } else {
+            recommendations.push("Token auth is off but LAN remote is disabled, so only this machine can reach the daemon. Enable POLYBLUE_API_TOKEN before exposing LAN remote.".to_string());
+        }
+        if lan_remote {
+            recommendations.push("API/WS traffic only accepts loopback/private (or POLYBLUE_ALLOWED_HOSTS) Host names; public hostnames are rejected.".to_string());
+        }
+        let mut o = Json::new_obj();
+        o.obj_set("ok", Json::Bool(true));
+        o.obj_set("driver", Json::str(driver));
+        o.obj_set("activeLinks", Json::Num(active_links as f64));
+        o.obj_set("syncLocked", Json::Bool(sync_locked));
+        o.obj_set("uptimeSec", Json::Num(uptime_sec as f64));
+        o.obj_set("tokenAuthEnabled", Json::Bool(token_required()));
+        o.obj_set("lanRemoteEnabled", Json::Bool(lan_remote));
+        o.obj_set(
+            "allowedHosts",
+            Json::Arr(
+                ALLOWED_HOSTS
+                    .get()
+                    .map(|v| v.iter().map(|h| Json::str(h)).collect())
+                    .unwrap_or_default(),
+            ),
+        );
+        o.obj_set(
+            "authFailures",
+            Json::Num(METRICS_AUTH_FAILURES.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "rateLimitedRequests",
+            Json::Num(METRICS_RATE_LIMITED.load(Ordering::Relaxed) as f64),
+        );
+        o.obj_set(
+            "blockedIps",
+            Json::Num(
+                rate_limiter()
+                    .lock()
+                    .unwrap()
+                    .blocked_count(now_ms()) as f64,
+            ),
+        );
+        o.obj_set(
+            "recommendations",
+            Json::Arr(recommendations.iter().map(|r| Json::str(r)).collect()),
         );
         return Response::json(200, &o);
     }
@@ -1385,6 +1556,148 @@ fn serve_static(ui_dir: &Path, raw_path: &str, req: &Request, cache: &StaticCach
     None
 }
 
+/// SHA-256 (FIPS 180-4) — used for strong static-file ETags and CSP
+/// inline-script hashes. Std-only, so implemented directly.
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bitlen = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    sha256_digest(data)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Weak-comparison `If-None-Match` evaluation against a strong ETag.
+fn inm_matches(req: &Request, etag: &str) -> bool {
+    let Some(value) = req.header("if-none-match") else {
+        return false;
+    };
+    value.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p.strip_prefix("W/").unwrap_or(p) == etag
+    })
+}
+
+/// Builds a Content-Security-Policy for an HTML document, hashing every
+/// inline `<script>` block (src-less) with SHA-256 so inline bootstrap /
+/// importmap scripts keep working without `'unsafe-inline'`.
+fn content_security_policy(html: &[u8]) -> String {
+    let lower: Vec<u8> = html.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let mut hashes: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&lower[pos..], b"<script") {
+        let start = pos + rel;
+        let Some(gt_rel) = find_subslice(&lower[start..], b">") else {
+            break;
+        };
+        let tag_end = start + gt_rel;
+        let tag_text = String::from_utf8_lossy(&lower[start..=tag_end]).into_owned();
+        let has_src = tag_text
+            .split_whitespace()
+            .skip(1)
+            .any(|tok| tok.starts_with("src="));
+        pos = tag_end + 1;
+        if has_src {
+            continue;
+        }
+        let Some(close_rel) = find_subslice(&lower[pos..], b"</script") else {
+            break;
+        };
+        let content = &html[pos..pos + close_rel];
+        let hash = format!("'sha256-{}'", base64_encode(&sha256_digest(content)));
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+        pos += close_rel;
+    }
+    let hashes_part = if hashes.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", hashes.join(" "))
+    };
+    format!(
+        "default-src 'self'; script-src 'self'{}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        hashes_part
+    )
+}
+
 fn is_compressible_mime(mime: &str) -> bool {
     mime.starts_with("text/")
         || matches!(mime, "application/json" | "application/xml" | "image/svg+xml")
@@ -1455,6 +1768,7 @@ fn gzip_and_cache(path: &Path, entry: &Arc<CachedFile>, cache: &StaticCache) -> 
                     len: entry.len,
                     bytes: Arc::clone(&entry.bytes),
                     gz: Some(Arc::clone(&gz)),
+                    etag: entry.etag.clone(),
                 }),
             );
         }
@@ -1507,11 +1821,13 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
             None => {
                 let raw = std::fs::read(path).ok()?;
                 let arc: Arc<[u8]> = Arc::from(raw);
+                let etag = format!("\"{}\"", sha256_hex(&arc));
                 let fresh = Arc::new(CachedFile {
                     mtime_secs,
                     len: file_len,
                     bytes: Arc::clone(&arc),
                     gz: None,
+                    etag,
                 });
                 if file_len <= 8 * 1024 * 1024 {
                     let mut map = cache.lock().unwrap();
@@ -1525,6 +1841,14 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
         }
     };
 
+    // Content-Security-Policy for HTML documents (inline scripts hashed).
+    if mime.starts_with("text/html") {
+        extra.push((
+            "Content-Security-Policy".to_string(),
+            content_security_policy(&entry.bytes),
+        ));
+    }
+
     // Gzip variant for compressible assets when the client accepts it
     // (generated once via the system gzip, then cached alongside).
     if compressible && accepts_gzip(req) {
@@ -1533,6 +1857,17 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
             .clone()
             .or_else(|| gzip_and_cache(path, &entry, cache))
         {
+            let gz_etag = format!("\"{}-gz\"", entry.etag.trim_matches('"'));
+            extra.push(("ETag".to_string(), gz_etag.clone()));
+            if inm_matches(req, &gz_etag) {
+                return Some(Response {
+                    status: 304,
+                    body: Body::Empty,
+                    content_type: None,
+                    extra_headers: extra,
+                    force_close: false,
+                });
+            }
             extra.push(("Content-Encoding".to_string(), "gzip".to_string()));
             return Some(Response {
                 status: 200,
@@ -1544,6 +1879,16 @@ fn serve_file(path: &Path, req: &Request, cache: &StaticCache) -> Option<Respons
         }
     }
 
+    extra.push(("ETag".to_string(), entry.etag.clone()));
+    if inm_matches(req, &entry.etag) {
+        return Some(Response {
+            status: 304,
+            body: Body::Empty,
+            content_type: None,
+            extra_headers: extra,
+            force_close: false,
+        });
+    }
     Some(Response {
         status: 200,
         body: Body::Shared(Arc::clone(&entry.bytes)),
@@ -1988,6 +2333,72 @@ mod tests {
         let extra = vec!["polyblue.lan".to_string(), "myhost".to_string()];
         assert!(host_allowed_in("myhost:4720", &extra));
         assert!(host_allowed_in("POLYBLUE.LAN:4720", &extra));
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn etag_if_none_match() {
+        let etag = "\"abc123\"";
+        let hit = test_req("GET", "/js/ui.js", &[("if-none-match", "\"abc123\"")]);
+        assert!(inm_matches(&hit, etag));
+        let weak = test_req("GET", "/js/ui.js", &[("if-none-match", "W/\"abc123\"")]);
+        assert!(inm_matches(&weak, etag));
+        let star = test_req("GET", "/js/ui.js", &[("if-none-match", "*")]);
+        assert!(inm_matches(&star, etag));
+        let miss = test_req("GET", "/js/ui.js", &[("if-none-match", "\"other\"")]);
+        assert!(!inm_matches(&miss, etag));
+        let none = test_req("GET", "/js/ui.js", &[]);
+        assert!(!inm_matches(&none, etag));
+    }
+
+    #[test]
+    fn csp_hashes_inline_scripts() {
+        let html = b"<html><head><script></script><script src=\"/x.js\"></script><script>abc</script></head></html>";
+        let csp = content_security_policy(html);
+        // Empty-script SHA-256 (base64) is a well-known constant.
+        assert!(csp.contains("'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='"), "csp: {csp}");
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("script-src 'self'"));
+        // Exactly two inline blocks hashed (src'd script skipped).
+        assert_eq!(csp.matches("'sha256-").count(), 2, "csp: {csp}");
+    }
+
+    #[test]
+    fn rate_limiter_windows_and_lockout() {
+        let mut lim = IpRateLimiter::new();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        for _ in 0..600 {
+            assert!(lim.check(ip, t0).is_ok());
+        }
+        assert_eq!(lim.check(ip, t0), Err(429));
+        // Window rolls over after 60s.
+        assert!(lim.check(ip, t0 + 60_000).is_ok());
+        // 10 auth failures lock the IP out for 120s.
+        for _ in 0..10 {
+            lim.record_auth_failure(ip, t0 + 61_000);
+        }
+        assert_eq!(lim.check(ip, t0 + 61_000), Err(403));
+        assert_eq!(lim.blocked_count(t0 + 61_000), 1);
+        assert!(lim.check(ip, t0 + 61_000 + 120_001).is_ok());
+        // A different IP is unaffected.
+        let other: IpAddr = "203.0.113.8".parse().unwrap();
+        assert!(lim.check(other, t0 + 61_000).is_ok());
     }
 
     #[test]

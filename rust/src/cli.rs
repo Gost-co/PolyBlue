@@ -20,6 +20,7 @@ Usage:
   polyblue sync optimize                 Calibrate + adopt suggested safety + re-align
   polyblue sync stability                Rolling phase/jitter/loss/confidence analytics
   polyblue metrics                       Show daemon request counters & uptime
+  polyblue security                      Show daemon security posture & recommendations
   polyblue group list                    List saved multi-device scenes
   polyblue group run <group-id>          Launch all devices in a group simultaneously
   polyblue doctor                        Display OS stack diagnostics & LAN remote URLs
@@ -351,6 +352,31 @@ fn inspect_tools(tools: &Json) -> String {
 
 fn dispatch(cmd: &str, args: &[String], client: &Client) -> Result<i32, String> {
     match cmd {
+        "security" => {
+            let s = client.request("GET", "/api/security", None)?;
+            let on_off = |v: Option<&Json>| {
+                if v.and_then(|x| x.as_bool()).unwrap_or(false) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            };
+            println!(
+                "Token auth {} · LAN remote {} · auth failures {} · rate-limited {} · blocked IPs {} · uptime {}s",
+                on_off(s.get("tokenAuthEnabled")),
+                on_off(s.get("lanRemoteEnabled")),
+                jnum(s.get("authFailures"), "0"),
+                jnum(s.get("rateLimitedRequests"), "0"),
+                jnum(s.get("blockedIps"), "0"),
+                jnum(s.get("uptimeSec"), "0")
+            );
+            if let Some(recs) = s.get("recommendations").and_then(|v| v.as_arr()) {
+                for r in recs {
+                    println!("• {}", jval(Some(r)));
+                }
+            }
+            Ok(0)
+        }
         "metrics" => {
             let m = client.request("GET", "/api/metrics", None)?;
             println!(

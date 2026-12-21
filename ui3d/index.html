@@ -138,11 +138,13 @@
     </div>
     <div class="insp-actions">
       <button id="btnSaveToken" class="btn btn-ghost btn-sm">Save token &amp; reload</button>
+      <button id="btnSecurity" class="btn btn-ghost btn-sm">Security posture</button>
       <button id="btnExportCfg" class="btn btn-ghost btn-sm">⭳ Export</button>
       <label class="btn btn-ghost btn-sm" for="cfgImportFile">⭱ Import</label>
       <input type="file" id="cfgImportFile" accept="application/json,.json" hidden />
       <button id="btnResetCfg" class="btn btn-ghost btn-sm btn-danger">Reset</button>
     </div>
+    <p class="hint" id="securityPosture"></p>
     <p class="hint">Export downloads the full persisted state (settings, scenes, per-device prefs). Import replaces it; Reset restores factory defaults.</p>
   </section>
 </aside>
