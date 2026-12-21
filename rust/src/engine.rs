@@ -7,7 +7,8 @@
 //! replaces the `setInterval` watchdog.
 
 use crate::domain::{
-    audio_get_f64, audio_set, best_free_tier, clamp, codec_spec, codec_tier, compute_sync_plan,
+    audio_get_f64, audio_set, base_latency_ms, best_free_tier, clamp, codec_spec, codec_tier,
+    compute_sync_plan,
     drift_compensation_ms, effective_codec_params, eq_obj, eq_preset, format_num, is_valid_quality_mode,
     js_round, new_group_id, now_ms, proximity_state, round2, DeviceExt, KalmanDriftEstimator,
 };
@@ -414,16 +415,11 @@ impl Engine {
     /// devices/store deep clones.
     pub fn health_fast(&self) -> Result<(String, i64, bool, i64), String> {
         let driver = self.driver()?;
-        let adapter = driver.get_adapter_info();
-        let driver_name = adapter
-            .get("driver")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let active_links = adapter
-            .get("activeLinks")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as i64;
+        // mode() equals the adapter "driver" string for every driver, and
+        // links are counted directly — no adapter-info build (or piconet
+        // budget computation) per health poll.
+        let driver_name = driver.mode().to_string();
+        let active_links = driver.active_links();
         let sync_locked = {
             let inner = self.inner.lock().unwrap();
             inner
@@ -1024,6 +1020,38 @@ impl Engine {
         }
 
         self.recompute_sync(true)?;
+
+        // Optional self-tuning: measure true latency for freshly connected
+        // audio devices that have no calibration yet (virtual driver
+        // loopback; unsupported drivers simply keep spec values).
+        let auto_calibrate = self
+            .get_settings()
+            .get("autoCalibrateOnConnect")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if auto_calibrate {
+            for id in &outcome.connected {
+                let needs = {
+                    let inner = self.inner.lock().unwrap();
+                    inner
+                        .devices_cache
+                        .iter()
+                        .find(|d| d.dev_id() == *id)
+                        .map(|d| {
+                            d.audio_supports_audio()
+                                && !matches!(
+                                    d.get("audio").and_then(|a| a.get("measuredLatencyMs")),
+                                    Some(Json::Num(_))
+                                )
+                        })
+                        .unwrap_or(false)
+                };
+                if needs {
+                    let _ = self.calibrate_device(id);
+                }
+            }
+        }
+
         self.emit_snapshot()?;
         Ok(outcome)
     }
@@ -1802,6 +1830,122 @@ impl Engine {
         Ok(final_dev)
     }
 
+    /// Read-only "what if" analysis of the current sync group: who the
+    /// bottleneck (slowest base latency) is, what the master target would
+    /// become without it, each device's share of the target, and a safety
+    /// buffer suggestion when the group is drifting past the lock threshold.
+    pub fn sync_analysis(&self) -> Json {
+        let (devices, safety, enabled, max_error) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.devices_cache.clone(),
+                inner
+                    .sync_state
+                    .get("safetyBufferMs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(12.0),
+                inner
+                    .sync_state
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                inner
+                    .sync_state
+                    .get("maxPhaseErrorMs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+            )
+        };
+        let plan = compute_sync_plan(&devices, enabled, safety);
+        let target = plan
+            .get("masterTargetLatencyMs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+
+        let mut rows: Vec<(String, String, String, f64)> = Vec::new();
+        for d in devices
+            .iter()
+            .filter(|d| d.dev_connected() && d.audio_supports_audio())
+        {
+            rows.push((
+                d.dev_id(),
+                d.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                d.get("audio")
+                    .and_then(|a| a.get("codec"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                base_latency_ms(d),
+            ));
+        }
+        rows.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+        let bottleneck = rows.first().cloned();
+
+        let without_ms = match &bottleneck {
+            Some((bid, _, _, _)) => {
+                let rest: Vec<Json> = devices
+                    .iter()
+                    .filter(|d| d.dev_id() != *bid)
+                    .cloned()
+                    .collect();
+                compute_sync_plan(&rest, enabled, safety)
+                    .get("masterTargetLatencyMs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+            }
+            None => 0.0,
+        };
+
+        let suggested_safety = if max_error <= 1.0 {
+            safety
+        } else {
+            clamp(safety + max_error.ceil(), 0.0, 100.0)
+        };
+
+        let mut out = Json::new_obj();
+        out.obj_set("masterTargetLatencyMs", Json::Num(target));
+        out.obj_set("syncEnabled", Json::Bool(enabled));
+        out.obj_set("safetyBufferMs", Json::Num(safety));
+        out.obj_set("suggestedSafetyMs", Json::Num(round2(suggested_safety)));
+        out.obj_set("maxPhaseErrorMs", Json::Num(max_error));
+        match &bottleneck {
+            Some((bid, bname, bcodec, bbase)) => {
+                let mut b = Json::new_obj();
+                b.obj_set("id", Json::str(bid));
+                b.obj_set("name", Json::str(bname));
+                b.obj_set("codec", Json::str(bcodec));
+                b.obj_set("baseLatencyMs", Json::Num(round2(*bbase)));
+                out.obj_set("bottleneck", b);
+            }
+            None => out.obj_set("bottleneck", Json::Null),
+        }
+        out.obj_set("targetWithoutBottleneckMs", Json::Num(round2(without_ms)));
+        let per: Vec<Json> = rows
+            .iter()
+            .map(|(id, name, codec, base)| {
+                let mut o = Json::new_obj();
+                o.obj_set("id", Json::str(id));
+                o.obj_set("name", Json::str(name));
+                o.obj_set("codec", Json::str(codec));
+                o.obj_set("baseLatencyMs", Json::Num(round2(*base)));
+                o.obj_set(
+                    "sharePct",
+                    Json::Num(if target > 0.0 {
+                        round2(base / target * 100.0)
+                    } else {
+                        0.0
+                    }),
+                );
+                o
+            })
+            .collect();
+        out.obj_set("devices", Json::Arr(per));
+        out
+    }
+
     pub fn recompute_sync(&self, apply_to_driver: bool) -> Result<(), String> {
         let (delays, routing, sync_copy, quality_changes) = {
             let mut inner = self.inner.lock().unwrap();
@@ -2098,6 +2242,9 @@ impl Engine {
                 }
                 if let Some(Json::Bool(b)) = patch.get("autoReconnectOnStartup") {
                     settings.obj_set("autoReconnectOnStartup", Json::Bool(*b));
+                }
+                if let Some(Json::Bool(b)) = patch.get("autoCalibrateOnConnect") {
+                    settings.obj_set("autoCalibrateOnConnect", Json::Bool(*b));
                 }
                 if let Some(stagger) = finite(patch.get("staggerPagingMs")) {
                     settings.obj_set(

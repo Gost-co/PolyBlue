@@ -253,6 +253,7 @@ export class UIPanels {
         (r) => `Driver mode → ${r.driverMode} (hot-swapped)`));
     $("setLanRemote").addEventListener("change", (e) => patchSettings({ lanRemoteEnabled: e.target.checked }));
     $("setAutoReconnect").addEventListener("change", (e) => patchSettings({ autoReconnectOnStartup: e.target.checked }));
+    $("setAutoCalibrate").addEventListener("change", (e) => patchSettings({ autoCalibrateOnConnect: e.target.checked }));
 
     const bindRange = (el, outId, fmt, key) => {
       el.addEventListener("pointerdown", () => { el.dataset.dragging = "1"; });
@@ -447,6 +448,21 @@ export class UIPanels {
     chip.textContent = `Δ ${fmt1(s.maxPhaseErrorMs)} ms`;
     chip.className = `chip ${s.syncLocked ? "locked" : "drift"}`;
 
+    const analysisEl = $("syncAnalysis");
+    if (analysisEl) {
+      const act = (state.devices || []).filter((d) => d.connected && d.audio?.supportsAudio);
+      const baseOf = (d) => Math.max(5, (d.audio.intrinsicLatencyMs || 0) + (d.audio.manualOffsetMs || 0));
+      if (act.length) {
+        const sorted = [...act].sort((a, b) => baseOf(b) - baseOf(a));
+        const b = sorted[0];
+        const rest = sorted[1] ? baseOf(sorted[1]) : 0;
+        const safety = s.safetyBufferMs ?? 12;
+        analysisEl.textContent = `Bottleneck: ${b.displayName || b.name} (${b.audio.codec}) at ${fmt1(baseOf(b))} ms sets the ${fmt1(s.masterTargetLatencyMs)} ms target — without it the group would lock at ~${fmt1(rest + (s.enabled ? safety : 0))} ms.`;
+      } else {
+        analysisEl.textContent = "Connect an audio output to see which device drives the master target.";
+      }
+    }
+
     const setToggle = (id, v) => { const el = $(id); if (document.activeElement !== el) el.checked = !!v; };
     setToggle("setSyncEnabled", s.enabled);
     setToggle("setAutoAlign", s.autoAlign);
@@ -464,6 +480,7 @@ export class UIPanels {
     const setCheck = (id, v) => { const el = $(id); if (document.activeElement !== el) el.checked = !!v; };
     setCheck("setLanRemote", s.lanRemoteEnabled);
     setCheck("setAutoReconnect", s.autoReconnectOnStartup);
+    setCheck("setAutoCalibrate", s.autoCalibrateOnConnect);
     this.touchSlider($("setStagger"), s.staggerPagingMs ?? 140, $("outStagger"), (v) => `${fmtInt(v)} ms`);
     this.touchSlider($("setWatchdog"), s.watchdogIntervalMs ?? 2200, $("outWatchdog"), (v) => `${fmt1(v / 1000)} s`);
   }

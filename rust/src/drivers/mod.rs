@@ -81,6 +81,18 @@ pub trait BluetoothDriver: Send + Sync {
     fn measure_latency(&self, _device_id: &str) -> Result<f64, String> {
         Err("Latency calibration is not supported by this driver.".to_string())
     }
+
+    /// Number of currently connected links (any kind), matching the
+    /// `activeLinks` field of `get_adapter_info()`. Drivers override with a
+    /// direct count so health checks needn't build a full adapter object
+    /// (and run the piconet-budget computation) per request.
+    fn active_links(&self) -> i64 {
+        self.get_adapter_info()
+            .get("activeLinks")
+            .and_then(|v| v.as_f64())
+            .map(|n| n as i64)
+            .unwrap_or(0)
+    }
 }
 
 /// Runs a command capturing stdout, with a hard timeout (kills on expiry).

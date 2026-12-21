@@ -465,6 +465,16 @@ impl BluetoothDriver for LinuxDriver {
         self.stop_scan()
     }
 
+    fn active_links(&self) -> i64 {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.dev_connected())
+            .count() as i64
+    }
+
     fn get_adapter_info(&self) -> Json {
         let st = self.state.lock().unwrap();
         adapter_info(
@@ -943,6 +953,16 @@ impl BluetoothDriver for WindowsDriver {
         Ok(())
     }
 
+    fn active_links(&self) -> i64 {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.dev_connected())
+            .count() as i64
+    }
+
     fn get_adapter_info(&self) -> Json {
         let st = self.state.lock().unwrap();
         adapter_info(
@@ -1392,6 +1412,16 @@ impl BluetoothDriver for MacOSDriver {
     fn shutdown(&self) -> Result<(), String> {
         self.state.lock().unwrap().discovering = false;
         Ok(())
+    }
+
+    fn active_links(&self) -> i64 {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.dev_connected())
+            .count() as i64
     }
 
     fn get_adapter_info(&self) -> Json {

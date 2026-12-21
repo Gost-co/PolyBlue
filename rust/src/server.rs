@@ -872,6 +872,9 @@ fn route(req: &Request, engine: &Arc<Engine>, ui_dir: &Option<PathBuf>, cache: &
     if segments == ["api", "sync", "auto-align"] && method == "POST" {
         return engine_result(engine.auto_align_all(), |s| Response::json(200, &s));
     }
+    if segments == ["api", "sync", "analysis"] && method == "GET" {
+        return Response::json(200, &engine.sync_analysis());
+    }
 
     // --- Lab: simulated RF interference (virtual driver) ---
     if segments == ["api", "lab", "interference"] && method == "POST" {

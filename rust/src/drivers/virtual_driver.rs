@@ -538,6 +538,16 @@ impl BluetoothDriver for VirtualDriver {
         Ok(())
     }
 
+    fn active_links(&self) -> i64 {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.dev_connected())
+            .count() as i64
+    }
+
     fn get_adapter_info(&self) -> Json {
         let state = self.state.lock().unwrap();
         adapter_info(
