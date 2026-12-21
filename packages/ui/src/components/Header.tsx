@@ -184,11 +184,23 @@ export function Header({
 
           <button
             onClick={onToggleTheme}
-            title="Toggle dark / light theme"
-            aria-label="Toggle dark / light theme"
-            className="p-2 rounded-lg border border-slate-200 dark:border-white/[0.08] bg-slate-100/70 dark:bg-white/[0.03] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            type="button"
+            role="switch"
+            aria-checked={darkMode}
+            title={`Switch to ${darkMode ? 'day' : 'night'} theme`}
+            aria-label={`Switch to ${darkMode ? 'day' : 'night'} theme`}
+            className="pb-theme-toggle"
           >
-            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            <span className={`pb-theme-icon ${!darkMode ? 'is-active' : ''}`} aria-hidden="true">
+              <Sun className="w-3.5 h-3.5" />
+            </span>
+            <span className={`pb-theme-track ${darkMode ? 'is-night' : ''}`} aria-hidden="true">
+              <span className="pb-theme-thumb" />
+            </span>
+            <span className={`pb-theme-icon ${darkMode ? 'is-active' : ''}`} aria-hidden="true">
+              <Moon className="w-3.5 h-3.5" />
+            </span>
+            <span className="pb-theme-label">{darkMode ? 'Night' : 'Day'}</span>
           </button>
         </div>
       </div>
