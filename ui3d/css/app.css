@@ -403,3 +403,101 @@ input[type="range"]::-moz-range-thumb { width: 11px; height: 11px; border-radius
 #labChip.locked { color: var(--emerald); border-color: rgba(52,211,153,0.5); }
 #labChip.drift { color: var(--amber); border-color: rgba(251,191,36,0.5); }
 .hint-inline { color: var(--text-faint); font-weight: 400; text-transform: none; letter-spacing: 0; }
+
+/* ============ 1.4 flagship polish layer (hand-tuned, bespoke) ============ */
+
+/* Aurora ambience layered over the WebGL scene, beneath the panels. */
+#vignette {
+  background:
+    radial-gradient(900px 520px at 18% -10%, rgba(56, 189, 248, 0.13), transparent 62%),
+    radial-gradient(760px 480px at 88% 108%, rgba(52, 211, 153, 0.10), transparent 60%),
+    radial-gradient(620px 420px at 78% 8%, rgba(167, 139, 250, 0.07), transparent 62%),
+    radial-gradient(ellipse at center, transparent 52%, rgba(1, 3, 8, 0.55) 100%);
+}
+
+/* Glass depth: inner top highlight + layered elevation shadows. */
+.card, #topbar {
+  box-shadow:
+    inset 0 1px 0 rgba(186, 230, 253, 0.09),
+    0 18px 44px rgba(1, 4, 10, 0.5),
+    0 2px 10px rgba(1, 4, 10, 0.35);
+}
+#inspectorCard {
+  box-shadow:
+    inset 0 1px 0 rgba(186, 230, 253, 0.12),
+    0 18px 44px rgba(1, 4, 10, 0.5),
+    0 0 24px rgba(56, 189, 248, 0.12);
+}
+
+/* Entrance choreography: staggered rise for panels and cards. */
+@keyframes pb-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.panel > * { animation: pb-rise 0.55s cubic-bezier(0.22, 0.9, 0.3, 1) both; }
+.panel > *:nth-child(1) { animation-delay: 0.04s; }
+.panel > *:nth-child(2) { animation-delay: 0.12s; }
+.panel > *:nth-child(3) { animation-delay: 0.20s; }
+.panel > *:nth-child(4) { animation-delay: 0.28s; }
+#topbar { animation: pb-rise 0.5s cubic-bezier(0.22, 0.9, 0.3, 1) both; }
+
+/* Typography: tabular figures everywhere numbers live. */
+.stat strong, .sync-numbers strong, .kv strong, output, .chip { font-variant-numeric: tabular-nums; }
+.brand-text h1 { letter-spacing: -0.015em; }
+.card-head h2 { letter-spacing: 0.09em; }
+::selection { background: rgba(56, 189, 248, 0.4); color: #f0f9ff; }
+
+/* Visible keyboard focus on every interactive surface. */
+.btn:focus-visible, .icon-btn:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Primary-action sheen sweep on hover. */
+.btn-primary, .btn-emerald { position: relative; overflow: hidden; }
+.btn-primary::after, .btn-emerald::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(115deg, transparent 32%, rgba(255, 255, 255, 0.38) 50%, transparent 68%);
+  transform: translateX(-130%); transition: transform 0.7s ease;
+}
+.btn-primary:hover::after, .btn-emerald:hover::after { transform: translateX(130%); }
+
+/* Slider thumb glow + press scale. */
+input[type="range"]::-webkit-slider-thumb { transition: box-shadow 0.15s ease, transform 0.15s ease; }
+input[type="range"]:hover::-webkit-slider-thumb { box-shadow: 0 0 12px rgba(56, 189, 248, 0.75); }
+input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.18); box-shadow: 0 0 16px rgba(56, 189, 248, 0.9); }
+
+/* Device rows glide on hover. */
+.device-row { transition: background 0.14s ease, transform 0.14s ease; }
+.device-row:hover { transform: translateX(2px); }
+
+/* Scrollbar polish. */
+.panel::-webkit-scrollbar-thumb:hover,
+.card-scroll::-webkit-scrollbar-thumb:hover,
+#logList::-webkit-scrollbar-thumb:hover,
+#paletteList::-webkit-scrollbar-thumb:hover { background: rgba(125, 190, 255, 0.55); }
+
+/* Palette refinement. */
+.palette-box {
+  border-radius: 16px;
+  box-shadow:
+    inset 0 1px 0 rgba(186, 230, 253, 0.1),
+    0 28px 72px rgba(0, 0, 0, 0.6),
+    0 0 44px rgba(56, 189, 248, 0.10);
+}
+.pal-item { transition: background 0.1s ease; }
+
+/* Topbar palette affordance. */
+#btnPalette { display: inline-flex; align-items: center; gap: 7px; }
+.kbd-chip {
+  font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px;
+  border: 1px solid var(--stroke-strong); background: rgba(125, 190, 255, 0.12);
+  color: var(--accent); line-height: 1.5;
+}
+
+/* Respect reduced-motion preferences across the flourish layer. */
+@media (prefers-reduced-motion: reduce) {
+  .panel > *, #topbar, .brand-mark span:nth-child(3) { animation: none !important; }
+  .btn, .device-row, .pal-item { transition: none !important; }
+  .btn-primary::after, .btn-emerald::after { display: none; }
+}

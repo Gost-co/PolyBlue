@@ -15,7 +15,7 @@
 <br />
 
 [![CI](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml/badge.svg)](https://github.com/Gost-co/PolyBlue/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-1.3.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.4.0-22D3EE.svg?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-06B6D4.svg?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-10B981.svg?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![Rust](https://img.shields.io/badge/Rust-1.74%2B-DEA584.svg?style=flat-square&logo=rust&logoColor=white)](rust/Cargo.toml)
@@ -47,7 +47,7 @@
 
 ## Screenshots
 
-The **PolyBlue 3D Command Center** — a live orbiting piconet scene with the Zero-Drift Sync panel, bottleneck insight, confidence score, device list, scenes, and engine log:
+The **PolyBlue 3D Command Center** — a live orbiting piconet scene with the Zero-Drift Sync panel, bottleneck insight, confidence score, device list, scenes, and engine log. Version 1.4 adds refined glass depth, restrained aurora lighting, and a keyboard-ready command palette: press **Ctrl/Cmd+K** (or use the top-bar Commands button).
 
 <div align="center">
   <img src="docs/assets/ui3d-screenshot.png" alt="PolyBlue 3D UI: glowing master-clock core with orbiting Bluetooth device nodes, latency beams, Zero-Drift Sync panel (208 ms target, 0 ms phase error, LOCKED), device list with codecs and RSSI, scenes, and engine log" width="100%" />
@@ -200,7 +200,8 @@ In `auto` mode the engine upgrades fidelity **only when it fits the group's exis
 ### 7. Observability & Persistence
 
 - **`GET /api/metrics`** — Process-lifetime request counters (total / API / static, response bytes, 4xx/5xx, live WebSocket subscribers), route-handler latency (avg/max ms), auth-failure and rate-limited counters, driver/uptime health. Also `polyblue metrics`.
-- **Security Audit Trail (1.3)** — `GET /api/audit?limit=` (CLI `polyblue audit [limit]`) exposes a bounded 256-event ring buffer of security rejections — failed token auth, auth lockouts, Host/CSRF blocks, LAN-gate rejects — with timestamps, source IPs, and details. `/api/security` includes the retained count (`auditEvents`).
+- **Prometheus scrape endpoint (1.4)** — `GET /metrics` exposes standard Prometheus text format for daemon request/error/auth/rate-limit counters, uptime, route latency, websocket subscribers, and retained audit count; protected by the same Host, limiter, and token gates as API traffic.
+- **Security Audit Trail (1.3/1.4)** — `GET /api/audit?limit=` (CLI `polyblue audit [limit]`) exposes a bounded 256-event ring buffer of security rejections — failed token auth, auth lockouts, Host/CSRF blocks, LAN-gate rejects — and persists JSON-lines history to `<data-dir>/audit.log` with bounded cross-platform rotation. `/api/security` includes the retained count (`auditEvents`).
 - **Capabilities Discovery (1.3)** — `GET /api/capabilities` (CLI `polyblue info`) returns daemon version, active driver, feature flags (token auth on/off included), enforced limits, and the endpoint inventory, so UIs and scripts can adapt without probing.
 - **Request IDs (1.3)** — every response carries an `X-Request-Id: pb-<n>` header (monotonic per-process sequence) for support and debugging correlation.
 - **`GET /api/security`** — Live security posture with recommendations (see [Security](#security--privacy)).
@@ -512,7 +513,8 @@ cd ui3d && npm install && npm run vendor
 | `PATCH` | `/api/settings` | Update driver backend, LAN remote, stagger/watchdog cadences, auto-calibrate/governor |
 | `GET` | `/api/config/export` | Export all scenes, calibrations, EQ curves, and device preferences as JSON |
 | `POST` | `/api/config/import` | Import a saved PolyBlue JSON profile |
-| `GET` | `/api/metrics` | Request counters, bytes, errors, WS subscribers, route latency, auth/rate-limit counters (Rust daemon) |
+| `GET` | `/api/metrics` | JSON request counters, bytes, errors, WS subscribers, route latency, auth/rate-limit counters (Rust daemon) |
+| `GET` | `/metrics` | Prometheus text exposition for requests, errors, auth/rate limits, uptime, latency, WS subscribers, audit count (Rust daemon) |
 | `GET` | `/api/security` | Security posture: token auth, LAN remote, allowed hosts, counters, audit count, recommendations |
 | `GET` | `/api/audit?limit=` | Security audit trail: bounded ring (256) of auth failures, lockouts, Host/CSRF/LAN rejects (Rust daemon) |
 | `GET` | `/api/capabilities` | Version, driver, feature flags, enforced limits, endpoint inventory (Rust daemon) |
@@ -630,7 +632,7 @@ polyblue/
 
 - **100% Local Execution** — PolyBlue runs entirely on your own machine (`localhost` or your private LAN). No analytics, no telemetry beacons, no account sign-ins, and no external API calls. The only outbound traffic is your browser asking *you* for the page.
 - **Strict Input & Hardware Safety** — All native Bluetooth shell arguments validate hardware MAC addresses (`isValidMacAddress`), escape audio card identifiers, and sanitize numeric API/CLI inputs against `NaN` or out-of-range values before touching OS drivers. Request bodies are capped (413 over 1 MB), headers capped at 64, and malformed JSON can never crash the daemon.
-- **Optional API Token Auth** — Set `POLYBLUE_API_TOKEN` and every `/api/*` route (except the `GET /api/health` probe) plus WebSocket upgrades require the token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket). Rejected attempts are counted (`authFailures` in `/api/metrics`), audit-logged with throttling, recorded in the security audit ring (`GET /api/audit`), and compared in constant time. The 3D UI has a token field; the CLI reads `POLYBLUE_TOKEN`.
+- **Optional API Token Auth + Rotation** — Set `POLYBLUE_API_TOKEN` and every `/api/*` route (except the `GET /api/health` probe) plus WebSocket upgrades require the token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket). During credential migration, set `POLYBLUE_API_TOKEN_PREVIOUS` to accept the old token temporarily; previous-token use is audit-logged and `/api/security` reports rotation state. Remove the previous token when clients have moved. Rejected attempts are counted (`authFailures` in `/api/metrics`) and audit-logged; the CLI reads `POLYBLUE_TOKEN`.
 - **CSRF & DNS-Rebinding Guards** — Cross-origin “simple request” mutations from untrusted Origins are rejected server-side (a forged form post can't produce the required custom header / JSON content-type / valid token). API/WS traffic only accepts loopback/private/`POLYBLUE_ALLOWED_HOSTS` Host names, defeating rebinding attacks from malicious websites.
 - **Per-IP Rate Limiting (non-loopback)** — API/WS clients from non-loopback addresses are limited to 600 requests/minute (→ 429); 10 authentication failures within a minute trigger a 120 s lockout (→ 403). Loopback clients are exempt. Counters surface in `/api/metrics` (`rateLimitedRequests`) and `/api/security` (`blockedIps`).
 - **Content-Security-Policy** — HTML responses carry a strict CSP whose `script-src` allowlist is generated per page from SHA-256 hashes of that page's own inline scripts — no `'unsafe-inline'` scripts for either UI. Plus `X-Frame-Options: DENY`, a restrictive `Permissions-Policy`, `nosniff`, and `no-referrer`.

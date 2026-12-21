@@ -274,3 +274,50 @@ input[type="range"].pb-slider::-moz-range-progress {
     transition-duration: 0.01ms !important;
   }
 }
+
+/*
+ * 1.4 flagship refinement layer (CSS-only, bespoke):
+ * deepened ambience, tabular telemetry figures, tactile press states,
+ * and a soft accent glow for KPI elevation. Layout classes from Tailwind
+ * remain authoritative; this layer only tunes motion, type, and light.
+ */
+.pb-shell-bg {
+  background:
+    radial-gradient(980px 460px at 85% -12%, rgb(56 189 248 / 0.12), transparent 62%),
+    radial-gradient(760px 420px at -12% 112%, rgb(52 211 153 / 0.07), transparent 62%),
+    radial-gradient(640px 400px at 55% 118%, rgb(167 139 250 / 0.05), transparent 64%),
+    var(--pb-bg);
+}
+
+body {
+  font-variant-numeric: tabular-nums;
+}
+
+h1,
+h2,
+h3 {
+  letter-spacing: -0.02em;
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.pb-kpi-card:hover {
+  box-shadow:
+    0 12px 32px rgb(2 8 23 / 0.28),
+    0 0 0 1px rgb(56 189 248 / 0.14),
+    0 0 28px rgb(56 189 248 / 0.08);
+}
+
+input[type="range"].pb-slider::-webkit-slider-thumb {
+  box-shadow:
+    0 1px 4px rgb(0 0 0 / 0.35),
+    0 0 0 3px rgb(56 189 248 / 0.12);
+}
+input[type="range"].pb-slider:active::-webkit-slider-thumb {
+  box-shadow:
+    0 1px 6px rgb(0 0 0 / 0.4),
+    0 0 0 5px rgb(56 189 248 / 0.22),
+    0 0 14px rgb(56 189 248 / 0.45);
+}

@@ -758,6 +758,7 @@ export class UIPanels {
     const list = $("paletteList");
     if (!root || !input || !list) return;
     this.paletteEls = { root, input, list };
+    $("btnPalette")?.addEventListener("click", () => this.openPalette());
 
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -795,6 +796,7 @@ export class UIPanels {
   }
 
   openPalette() {
+    if (!this.paletteEls) return;
     this.paletteOpen = true;
     this.paletteIndex = 0;
     const { root, input } = this.paletteEls;
