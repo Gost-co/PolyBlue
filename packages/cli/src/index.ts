@@ -4,9 +4,14 @@ import type { PolyBlueSnapshot } from '@polyblue/shared';
 const BASE_URL = (process.env.POLYBLUE_URL ?? 'http://127.0.0.1:4720').replace(/\/$/, '');
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = process.env.POLYBLUE_TOKEN;
   const res = await fetch(`${BASE_URL}${path}`, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'X-PolyBlue-Token': token } : {}),
+      ...(init?.headers ?? {})
+    }
   });
   if (!res.ok) {
     const body = await res.text();
@@ -34,7 +39,8 @@ Usage:
   polyblue doctor                        Display OS stack diagnostics & LAN remote URLs
 
 Environment:
-  POLYBLUE_URL   Daemon endpoint (default: http://127.0.0.1:4720)
+  POLYBLUE_URL     Daemon endpoint (default: http://127.0.0.1:4720)
+  POLYBLUE_TOKEN   Optional API token when daemon authentication is enabled
 `);
 }
 

@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import { WebSocket } from 'ws';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createPolyBlueServer, type RunningPolyBlueServer } from './server.js';
 
@@ -48,16 +50,95 @@ describe('PolyBlue HTTP server hardening', () => {
     expect(res.status).toBe(404);
   });
 
-  it('only reflects CORS origins for loopback / private-LAN hosts', async () => {
+  it('only reflects same-host and loopback development origins', async () => {
     const evil = await fetch(`${baseUrl}/api/health`, {
       headers: { Origin: 'https://evil.example.com' }
     });
     expect(evil.headers.get('access-control-allow-origin')).toBeNull();
 
+    const otherLanHost = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'http://192.168.1.90:5173' }
+    });
+    expect(otherLanHost.headers.get('access-control-allow-origin')).toBeNull();
+
     const local = await fetch(`${baseUrl}/api/health`, {
       headers: { Origin: 'http://127.0.0.1:5173' }
     });
     expect(local.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+  });
+
+  it('rejects attacker-controlled Host headers to prevent DNS rebinding', async () => {
+    const status = await new Promise<number>((resolve, reject) => {
+      const request = http.get({
+        hostname: '127.0.0.1',
+        port: server.port,
+        path: '/api/state',
+        headers: { Host: 'attacker.example' }
+      }, (response) => {
+        response.resume();
+        resolve(response.statusCode ?? 0);
+      });
+      request.on('error', reject);
+    });
+    expect(status).toBe(403);
+  });
+
+  it('blocks cross-origin browser mutations even when they use simple form content types', async () => {
+    const res = await fetch(`${baseUrl}/api/config/reset`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example.com',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Sec-Fetch-Site': 'cross-site'
+      },
+      body: 'reset=1'
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error: expect.stringMatching(/cross-origin/i) });
+  });
+
+  it('rejects cross-origin WebSocket upgrades instead of exposing snapshots to browser pages', async () => {
+    const status = await new Promise<number>((resolve, reject) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, {
+        origin: 'https://evil.example.com'
+      });
+      socket.once('unexpected-response', (_request, response) => resolve(response.statusCode ?? 0));
+      socket.once('open', () => {
+        socket.close();
+        resolve(101);
+      });
+      socket.once('error', reject);
+    });
+    expect(status).toBe(403);
+  });
+
+  it('requires a configured token for protected API routes while leaving health open', async () => {
+    const oldToken = process.env.POLYBLUE_API_TOKEN;
+    const oldPrevious = process.env.POLYBLUE_API_TOKEN_PREVIOUS;
+    process.env.POLYBLUE_API_TOKEN = 'correct-horse-battery-staple';
+    delete process.env.POLYBLUE_API_TOKEN_PREVIOUS;
+    const tokenServer = await createPolyBlueServer({
+      host: '127.0.0.1', port: 0, dataDir: tempDir, forcedDriver: 'virtual', serveUi: false
+    });
+    try {
+      const tokenUrl = `http://127.0.0.1:${tokenServer.port}`;
+      expect((await fetch(`${tokenUrl}/api/health`)).status).toBe(200);
+      expect((await fetch(`${tokenUrl}/api/state`)).status).toBe(401);
+      const authorized = await fetch(`${tokenUrl}/api/state`, {
+        headers: { 'X-PolyBlue-Token': 'correct-horse-battery-staple' }
+      });
+      expect(authorized.status).toBe(200);
+      const posture = await fetch(`${tokenUrl}/api/security`, {
+        headers: { Authorization: 'Bearer correct-horse-battery-staple' }
+      });
+      expect(await posture.json()).toMatchObject({ tokenAuthEnabled: true });
+    } finally {
+      await tokenServer.close();
+      if (oldToken === undefined) delete process.env.POLYBLUE_API_TOKEN;
+      else process.env.POLYBLUE_API_TOKEN = oldToken;
+      if (oldPrevious === undefined) delete process.env.POLYBLUE_API_TOKEN_PREVIOUS;
+      else process.env.POLYBLUE_API_TOKEN_PREVIOUS = oldPrevious;
+    }
   });
 
   it('sets hardening headers and disables API caching', async () => {
