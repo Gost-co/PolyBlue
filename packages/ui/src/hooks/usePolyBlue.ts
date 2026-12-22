@@ -41,10 +41,23 @@ export type DevicePatch = {
   proximity?: Partial<ProximityRule>;
 };
 
+function readApiToken(): string {
+  try {
+    return window.sessionStorage.getItem('polyblue.apiToken') ?? '';
+  } catch {
+    return '';
+  }
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = readApiToken();
   const res = await fetch(url, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'X-PolyBlue-Token': token } : {}),
+      ...(init?.headers ?? {})
+    }
   });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
@@ -207,6 +220,20 @@ export function usePolyBlue() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastNotice | null>(null);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
+  const [apiToken, setApiToken] = useState(() => readApiToken());
+
+  const updateApiToken = useCallback((value: string) => {
+    const token = value.trim();
+    try {
+      if (token) window.sessionStorage.setItem('polyblue.apiToken', token);
+      else window.sessionStorage.removeItem('polyblue.apiToken');
+    } catch {
+      setErrorBanner('Browser session storage is unavailable; the API token was not saved.');
+      return;
+    }
+    setApiToken(token);
+    setErrorBanner(null);
+  }, []);
 
   const reconnectTimer = useRef<number | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -255,8 +282,10 @@ export function usePolyBlue() {
     const connectWs = () => {
       if (!active) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
-      socket = new WebSocket(wsUrl);
+      const wsUrl = new URL(`${protocol}//${window.location.host}/ws`);
+      const token = readApiToken();
+      if (token) wsUrl.searchParams.set('token', token);
+      socket = new WebSocket(wsUrl.toString());
 
       socket.onopen = () => {
         if (!active) return;
@@ -393,7 +422,7 @@ export function usePolyBlue() {
       if (settingsQueue.current?.timer) window.clearTimeout(settingsQueue.current.timer);
       socket?.close();
     };
-  }, [fetchState, pushLog]);
+  }, [fetchState, pushLog, apiToken]);
 
   const runAction = useCallback(
     async <T,>(label: string, fn: () => Promise<T>): Promise<T | null> => {
@@ -737,6 +766,8 @@ export function usePolyBlue() {
     clearToast: () => setToast(null),
     logs,
     pushLog,
+    apiToken,
+    updateApiToken,
     setAdapterPower,
     startScan,
     stopScan,

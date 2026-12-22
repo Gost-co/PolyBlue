@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { isIP } from 'node:net';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -41,20 +43,86 @@ function paramStr(value: string | string[] | undefined): string {
   return raw ?? '';
 }
 
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase();
-  if (host === 'localhost' || host === '::1' || host === '[::1]') return true;
-  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    if (a === 127 || a === 10) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
+function normalizedHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = normalizedHostname(hostname);
+  return host === 'localhost' || host === '::1' || (isIP(host) === 4 && Number(host.split('.')[0]) === 127) || host.endsWith('.localhost');
+}
+
+function isAllowedLocalHost(hostname: string): boolean {
+  const host = normalizedHostname(hostname);
+  if (isLoopbackHost(host) || host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.home')) return true;
+
+  if (isIP(host) === 4) {
+    const octets = host.split('.').map(Number);
+    if (octets.some((octet) => octet < 0 || octet > 255)) return false;
+    const [a, b] = octets;
+    return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+  }
+  if (isIP(host) === 6) {
+    return host === '::1' || /^(fc|fd|fe[89ab])/i.test(host);
+  }
+  return false;
+}
+
+function requestHost(req: Request): string | null {
+  try {
+    return new URL(`http://${req.headers.host ?? ''}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/** Same-host browser clients and loopback development UIs are trusted. Do not
+ * treat every RFC1918 origin as trusted: any compromised device on the LAN
+ * could otherwise issue authenticated-by-network requests to the daemon. */
+function isTrustedBrowserOrigin(req: Request): boolean {
+  const rawOrigin = req.headers.origin;
+  if (typeof rawOrigin !== 'string' || rawOrigin === 'null') return false;
+  try {
+    const origin = new URL(rawOrigin);
+    if (origin.protocol !== 'http:' && origin.protocol !== 'https:') return false;
+    const host = requestHost(req);
+    if (!host) return false;
+    return origin.hostname.toLowerCase() === host || (isLoopbackHost(origin.hostname) && isLoopbackHost(host));
+  } catch {
     return false;
   }
-  // LAN mDNS / router hostnames on the local network.
-  return host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.home');
+}
+
+function extractApiToken(req: Request): string | undefined {
+  const custom = req.headers['x-polyblue-token'];
+  if (typeof custom === 'string') return custom;
+  const authorization = req.headers.authorization;
+  if (typeof authorization === 'string' && /^Bearer\s+/i.test(authorization)) {
+    return authorization.replace(/^Bearer\s+/i, '').trim();
+  }
+  return undefined;
+}
+
+function extractWebSocketToken(req: http.IncomingMessage): string | undefined {
+  const header = req.headers['x-polyblue-token'];
+  if (typeof header === 'string') return header;
+  const authorization = req.headers.authorization;
+  if (typeof authorization === 'string' && /^Bearer\s+/i.test(authorization)) {
+    return authorization.replace(/^Bearer\s+/i, '').trim();
+  }
+  try {
+    return new URL(req.url ?? '/', 'http://localhost').searchParams.get('token') ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function tokenMatches(candidate: string | undefined, expected: string): boolean {
+  if (candidate === undefined || !expected) return false;
+  // Hash both values first so comparison length does not leak token length.
+  const actual = createHash('sha256').update(candidate).digest();
+  const wanted = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(actual, wanted);
 }
 
 function parseDeviceIdArray(raw: unknown): string[] {
@@ -75,6 +143,10 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
     port,
     forcedDriver: options?.forcedDriver
   });
+  // Read once at startup so token rotation/config changes are deliberate and
+  // consistent across HTTP and WebSocket requests.
+  const apiToken = process.env.POLYBLUE_API_TOKEN ?? '';
+  const previousToken = apiToken ? process.env.POLYBLUE_API_TOKEN_PREVIOUS ?? '' : '';
 
   await engine.initialize();
 
@@ -89,14 +161,7 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
         callback(null, { origin: true });
         return;
       }
-      let allowed = false;
-      try {
-        const url = new URL(origin);
-        const reqHost = (req.headers.host ?? '').split(':')[0];
-        allowed = url.hostname === reqHost || isPrivateOrLoopbackHost(url.hostname);
-      } catch {
-        allowed = false;
-      }
+      const allowed = isTrustedBrowserOrigin(req as Request);
       callback(null, { origin: allowed });
     })
   );
@@ -112,10 +177,46 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
     next();
   });
 
+  // DNS-rebinding defense: local daemon APIs must be addressed using a local
+  // hostname/address, not an attacker-controlled public Host header.
+  app.use('/api', (req, res, next) => {
+    if (!isAllowedLocalHost(requestHost(req) ?? '')) {
+      res.status(403).json({ error: 'Host not allowed for local daemon API' });
+      return;
+    }
+    next();
+  });
+
   // Enforce LAN Companion Remote access setting (always permits localhost & local reverse proxies)
   app.use((req, res, next) => {
     if (!engine.getSettings().lanRemoteEnabled && !isLoopbackAddress(req.socket.remoteAddress)) {
       res.status(403).json({ error: 'LAN Companion Remote is disabled in PolyBlue Settings.' });
+      return;
+    }
+    next();
+  });
+
+  // Token auth is optional for backwards-compatible local installs, but when
+  // configured it protects every API route except the lightweight health probe.
+  // Browser mutations also require a same-host/loopback Origin unless a valid
+  // token was presented; this blocks simple-form CSRF even when CORS is bypassed.
+  app.use('/api', (req, res, next) => {
+    const token = extractApiToken(req);
+    const authenticated = tokenMatches(token, apiToken) || tokenMatches(token, previousToken);
+    const isHealthProbe = req.method === 'GET' && req.path === '/health';
+    if (apiToken && !authenticated && !isHealthProbe) {
+      res.status(401).json({ error: 'API token required or invalid' });
+      return;
+    }
+
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (
+      isMutation &&
+      !authenticated &&
+      ((typeof req.headers.origin === 'string' && !isTrustedBrowserOrigin(req)) || fetchSite === 'cross-site')
+    ) {
+      res.status(403).json({ error: 'Cross-origin request blocked. Use a same-host client or an API token.' });
       return;
     }
     next();
@@ -142,6 +243,21 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
       res.json(await engine.getSnapshot());
     })
   );
+
+  app.get('/api/security', (_req, res) => {
+    const lanRemoteEnabled = engine.getSettings().lanRemoteEnabled;
+    const recommendations: string[] = [];
+    if (!apiToken) recommendations.push('Set POLYBLUE_API_TOKEN before exposing the daemon to a network.');
+    if (lanRemoteEnabled && !apiToken) recommendations.push('LAN remote is enabled without API token authentication.');
+    if (!lanRemoteEnabled) recommendations.push('LAN remote access is disabled.');
+    res.json({
+      ok: true,
+      tokenAuthEnabled: Boolean(apiToken),
+      tokenRotationActive: Boolean(previousToken),
+      lanRemoteEnabled,
+      recommendations
+    });
+  });
 
   // ---- Adapter Controls ----
   app.post(
@@ -375,7 +491,32 @@ export async function createPolyBlueServer(options?: ServerOptions): Promise<Run
   });
 
   const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws',
+    verifyClient: (info, done) => {
+      const req = info.req;
+      const token = extractWebSocketToken(req);
+      const authenticated = tokenMatches(token, apiToken) || tokenMatches(token, previousToken);
+      if (!isAllowedLocalHost(requestHost(req as Request) ?? '')) {
+        done(false, 403, 'Host not allowed for local daemon API');
+        return;
+      }
+      if (!engine.getSettings().lanRemoteEnabled && !isLoopbackAddress(req.socket.remoteAddress)) {
+        done(false, 403, 'LAN Companion Remote disabled');
+        return;
+      }
+      if (apiToken && !authenticated) {
+        done(false, 401, 'API token required or invalid');
+        return;
+      }
+      if (req.headers.origin && !authenticated && !isTrustedBrowserOrigin(req as Request)) {
+        done(false, 403, 'Cross-origin WebSocket blocked');
+        return;
+      }
+      done(true);
+    }
+  });
 
   // Heartbeat: ping clients every 30s and terminate sockets that stop
   // ponging, so dead tabs/phones don't linger in wss.clients forever.

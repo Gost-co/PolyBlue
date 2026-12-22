@@ -23,6 +23,8 @@ interface DiagnosticsPanelProps {
   darkMode: boolean;
   onToggleTheme: () => void;
   onUpdateSettings: (patch: Partial<DaemonSettings>) => void;
+  apiToken: string;
+  onUpdateApiToken: (token: string) => void;
   onUpdateSync: (patch: Partial<SyncConfig>) => void;
   onExportConfig: () => Promise<Record<string, unknown>>;
   onImportConfig: (cfg: Record<string, unknown>) => Promise<unknown>;
@@ -42,6 +44,8 @@ export function DiagnosticsPanel({
   darkMode,
   onToggleTheme,
   onUpdateSettings,
+  apiToken,
+  onUpdateApiToken,
   onUpdateSync,
   onExportConfig,
   onImportConfig,
@@ -51,6 +55,8 @@ export function DiagnosticsPanel({
   const [configStatus, setConfigStatus] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [tokenDraft, setTokenDraft] = useState(apiToken);
+  const [tokenSaved, setTokenSaved] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const handleExport = async () => {
@@ -340,6 +346,43 @@ export function DiagnosticsPanel({
             checked={settings.lanRemoteEnabled}
             onChange={(val) => onUpdateSettings({ lanRemoteEnabled: val })}
           />
+
+          <div className="space-y-2 rounded-xl border border-slate-200 dark:border-[#212E47] bg-slate-50 dark:bg-[#101827] p-3">
+            <label htmlFor="api-token" className="block text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Daemon API token
+            </label>
+            <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              Optional. Paste the token configured as POLYBLUE_API_TOKEN. It is kept in this browser tab session only.
+            </p>
+            <div className="flex gap-2">
+              <input
+                id="api-token"
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                value={tokenDraft}
+                onChange={(event) => {
+                  setTokenDraft(event.target.value);
+                  setTokenSaved(false);
+                }}
+                placeholder="Enter daemon token"
+                className="min-w-0 flex-1 rounded-lg border border-slate-300 dark:border-[#273652] bg-white dark:bg-[#0B111C] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-cyan-500"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateApiToken(tokenDraft);
+                  setTokenSaved(true);
+                }}
+                className="rounded-lg bg-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 cursor-pointer"
+              >
+                {tokenSaved ? 'Applied' : 'Apply'}
+              </button>
+            </div>
+            <p className="text-[10px] text-slate-500 dark:text-slate-400">
+              {apiToken ? 'A session token is active.' : 'No browser token is active.'} Clearing the field and applying removes it.
+            </p>
+          </div>
 
           {settings.lanRemoteEnabled ? (
             <div className="space-y-1.5">

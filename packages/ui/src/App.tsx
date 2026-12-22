@@ -305,6 +305,8 @@ export function App() {
                     darkMode={darkMode}
                     onToggleTheme={toggleTheme}
                     onUpdateSettings={pb.updateSettings}
+                    apiToken={pb.apiToken}
+                    onUpdateApiToken={pb.updateApiToken}
                     onUpdateSync={pb.updateSync}
                     onExportConfig={pb.exportConfig}
                     onImportConfig={pb.importConfig}
