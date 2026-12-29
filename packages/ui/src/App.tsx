@@ -60,6 +60,7 @@ export function App() {
   const [inspectedDeviceId, setInspectedDeviceId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [groupDraftIds, setGroupDraftIds] = useState<string[]>([]);
+  const [tokenDraft, setTokenDraft] = useState(pb.apiToken);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -143,6 +144,8 @@ export function App() {
     [pb.updateDevice]
   );
 
+  const showTokenLogin = Boolean(pb.errorBanner && /token|unauthorized|401/i.test(pb.errorBanner));
+
   if (!pb.snapshot) {
     return (
       <div className="pb-shell-bg min-h-dvh text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
@@ -167,6 +170,38 @@ export function App() {
             <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-300">
               {pb.errorBanner}
             </div>
+          )}
+          {showTokenLogin && (
+            <form
+              className="text-left space-y-2 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-900/60"
+              onSubmit={(event) => {
+                event.preventDefault();
+                pb.updateApiToken(tokenDraft);
+              }}
+            >
+              <label htmlFor="initial-api-token" className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                Daemon API token
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="initial-api-token"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={tokenDraft}
+                  onChange={(event) => setTokenDraft(event.target.value)}
+                  placeholder="Enter daemon token"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-cyan-500"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 cursor-pointer"
+                >
+                  Connect
+                </button>
+              </div>
+              <p className="text-[10px] text-slate-500 dark:text-slate-400">Stored only in this browser tab session.</p>
+            </form>
           )}
         </div>
       </div>
@@ -305,6 +340,8 @@ export function App() {
                     darkMode={darkMode}
                     onToggleTheme={toggleTheme}
                     onUpdateSettings={pb.updateSettings}
+                    apiToken={pb.apiToken}
+                    onUpdateApiToken={pb.updateApiToken}
                     onUpdateSync={pb.updateSync}
                     onExportConfig={pb.exportConfig}
                     onImportConfig={pb.importConfig}
