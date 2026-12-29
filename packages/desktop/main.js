@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const DAEMON_PORT = process.env.POLYBLUE_PORT || '4720';
+const DAEMON_TOKEN = process.env.POLYBLUE_API_TOKEN || process.env.POLYBLUE_TOKEN || '';
 const EXTERNAL_UI_URL = process.env.POLYBLUE_UI_URL || null;
 const APP_URL = EXTERNAL_UI_URL || `http://127.0.0.1:${DAEMON_PORT}`;
 const APP_ORIGIN = (() => {
@@ -13,6 +14,12 @@ const APP_ORIGIN = (() => {
     return APP_URL;
   }
 })();
+
+function daemonRequest(pathname, init = {}) {
+  const headers = { ...(init.headers || {}) };
+  if (DAEMON_TOKEN) headers['X-PolyBlue-Token'] = DAEMON_TOKEN;
+  return fetch(`http://127.0.0.1:${DAEMON_PORT}${pathname}`, { ...init, headers });
+}
 
 let mainWindow = null;
 let tray = null;
@@ -53,7 +60,7 @@ function resolveUiDir() {
 
 async function daemonHealthy() {
   try {
-    const res = await fetch(`http://127.0.0.1:${DAEMON_PORT}/api/health`, {
+    const res = await daemonRequest('/api/health', {
       signal: AbortSignal.timeout(900)
     });
     return res.ok;
@@ -266,7 +273,7 @@ function createTray() {
     {
       label: 'Auto-Align Audio Sync',
       click: () => {
-        void fetch(`http://127.0.0.1:${DAEMON_PORT}/api/sync/auto-align`, { method: 'POST' }).catch(() => {});
+        void daemonRequest('/api/sync/auto-align', { method: 'POST' }).catch(() => {});
       }
     },
     { type: 'separator' },

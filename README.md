@@ -459,7 +459,7 @@ cd ui3d && npm install && npm run vendor
 | `POLYBLUE_UI_DIR` | `packages/ui/dist` | Static UI directory served by the daemon (point at `ui3d` for the 3D UI) |
 | `POLYBLUE_DATA_DIR` | `~/.config/polyblue` | Persistent directory for scenes, latency trims, EQ, and device prefs (`state.json`) |
 | `POLYBLUE_API_TOKEN` | _(unset)_ | When set, `/api/*` (except `GET /api/health`) and `/ws` upgrades require this token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket) |
-| `POLYBLUE_TOKEN` | _(unset)_ | API token sent by the `polyblue` CLI |
+| `POLYBLUE_TOKEN` | _(unset)_ | API token sent by the `polyblue` CLI and Electron tray |
 | `POLYBLUE_ALLOWED_HOSTS` | _(loopback/private only)_ | Extra comma-separated Host names accepted on API/WS traffic (DNS-rebinding defense) |
 | `POLYBLUE_URL` | `http://127.0.0.1:4720` | Target daemon endpoint used by the `polyblue` CLI |
 | `POLYBLUE_UI_URL` | `http://127.0.0.1:4720` | Custom Studio UI URL for the Electron desktop wrapper |
@@ -632,17 +632,16 @@ polyblue/
 
 - **100% Local Execution** — PolyBlue runs entirely on your own machine (`localhost` or your private LAN). No analytics, no telemetry beacons, no account sign-ins, and no external API calls. The only outbound traffic is your browser asking *you* for the page.
 - **Strict Input & Hardware Safety** — All native Bluetooth shell arguments validate hardware MAC addresses (`isValidMacAddress`), escape audio card identifiers, and sanitize numeric API/CLI inputs against `NaN` or out-of-range values before touching OS drivers. Request bodies are capped (413 over 1 MB), headers capped at 64, and malformed JSON can never crash the daemon.
-- **Optional API Token Auth + Rotation** — Set `POLYBLUE_API_TOKEN` and every `/api/*` route (except the `GET /api/health` probe) plus WebSocket upgrades require the token (`X-PolyBlue-Token` header, `Authorization: Bearer`, or `?token=` for WebSocket). During credential migration, set `POLYBLUE_API_TOKEN_PREVIOUS` to accept the old token temporarily; previous-token use is audit-logged and `/api/security` reports rotation state. Remove the previous token when clients have moved. Rejected attempts are counted (`authFailures` in `/api/metrics`) and audit-logged; the CLI reads `POLYBLUE_TOKEN`.
-- **CSRF & DNS-Rebinding Guards** — Cross-origin “simple request” mutations from untrusted Origins are rejected server-side (a forged form post can't produce the required custom header / JSON content-type / valid token). API/WS traffic only accepts loopback/private/`POLYBLUE_ALLOWED_HOSTS` Host names, defeating rebinding attacks from malicious websites.
-- **Per-IP Rate Limiting (non-loopback)** — API/WS clients from non-loopback addresses are limited to 600 requests/minute (→ 429); 10 authentication failures within a minute trigger a 120 s lockout (→ 403). Loopback clients are exempt. Counters surface in `/api/metrics` (`rateLimitedRequests`) and `/api/security` (`blockedIps`).
-- **Content-Security-Policy** — HTML responses carry a strict CSP whose `script-src` allowlist is generated per page from SHA-256 hashes of that page's own inline scripts — no `'unsafe-inline'` scripts for either UI. Plus `X-Frame-Options: DENY`, a restrictive `Permissions-Policy`, `nosniff`, and `no-referrer`.
-- **Static Path Safety** — Static serving canonicalizes paths so symlinks can never escape the UI root; strong SHA-256 ETags with `If-None-Match` → 304 keep caching honest.
-- **Security Posture Endpoint** — `GET /api/security` (or `polyblue security`, or the 3D UI's Security posture button) reports token-auth/LAN-remote state, allowed hosts, counters, and actionable recommendations.
+- **Optional API Token Auth + Rotation** — Set `POLYBLUE_API_TOKEN` and every `/api/*` route (except the `GET /api/health` probe) plus WebSocket upgrades require the token (`X-PolyBlue-Token`, `Authorization: Bearer`, or `?token=` for WebSocket). `POLYBLUE_API_TOKEN_PREVIOUS` temporarily accepts an old token during rotation. The Node UI accepts a tab-session token in Settings; the CLI and Electron tray read `POLYBLUE_TOKEN` (the Electron shell also accepts `POLYBLUE_API_TOKEN`). The Rust daemon additionally audit-logs previous-token use and rejected attempts.
+- **CSRF & Origin Guards** — The Node daemon rejects untrusted-origin mutations and WebSocket upgrades, including simple form requests that CORS alone cannot stop. API and WebSocket Host headers are restricted to loopback, private/link-local addresses, or local-network names (`.local`, `.lan`, `.home`), preventing public-host DNS rebinding. Its CORS allowlist is same-host plus loopback development origins (not arbitrary RFC1918 hosts). The Rust daemon has corresponding Host and DNS-rebinding defenses.
+- **Abuse Controls (Rust daemon)** — Non-loopback API/WS clients are limited to 600 requests/minute; 10 authentication failures within a minute trigger a 120 s lockout. Counters and the bounded security audit trail are available through `/api/metrics` and `/api/audit`.
+- **HTTP & Static Serving Hardening** — Responses use `nosniff` and `no-referrer`; API responses are not cached. The Rust static server adds CSP, canonicalized path checks, and SHA-256 ETags. The Electron wrapper uses context isolation, disables Node integration, and exposes a minimal preload bridge.
+- **Security Posture Endpoint** — `GET /api/security` reports token-auth and LAN-remote state plus actionable recommendations (additional counters and host posture are exposed by the Rust daemon).
 - **Hardened Electron Wrapper** — Context isolation is enabled (`contextIsolation: true`, `nodeIntegration: false`) with a minimal read-only preload bridge (`window.polyblueDesktop`).
 - **Responsible Disclosure** — See [SECURITY.md](SECURITY.md) for vulnerability reporting guidelines.
 
 > [!TIP]
-> **Exposing PolyBlue on your LAN?** Set `POLYBLUE_API_TOKEN` to a long random value, paste it into each client's token field (3D UI settings / `POLYBLUE_TOKEN` for CLI), and run `polyblue security` to confirm your posture. The rate limiter and Host allowlist protect you even before someone guesses right.
+> **Exposing PolyBlue on your LAN?** Set `POLYBLUE_API_TOKEN` to a long random value, paste it into each client's token field (React or 3D UI settings / `POLYBLUE_TOKEN` for CLI and Electron tray), and run `polyblue security` to confirm your posture. The rate limiter and Host allowlist protect you even before someone guesses right.
 
 ---
 
@@ -700,7 +699,7 @@ The Web Bluetooth API is supported in Chromium-based browsers (Chrome, Edge, Bra
 <details>
 <summary><strong>Everything returns 401 Unauthorized</strong></summary>
 
-The daemon has `POLYBLUE_API_TOKEN` set and your client didn't send it. Send `Authorization: Bearer <token>` (or `X-PolyBlue-Token`), set `POLYBLUE_TOKEN` for the CLI, or paste it into the 3D UI's token field. `GET /api/health` stays open for liveness probes. After 10 failed attempts from a non-loopback IP you'll be locked out for 120 s (403) — wait it out.
+The daemon has `POLYBLUE_API_TOKEN` set and your client didn't send it. Send `Authorization: Bearer <token>` (or `X-PolyBlue-Token`), set `POLYBLUE_TOKEN` for the CLI and Electron tray, or paste it into the React or 3D UI's token field. `GET /api/health` stays open for liveness probes. After 10 failed attempts from a non-loopback IP you'll be locked out for 120 s (403) — wait it out.
 
 </details>
 
